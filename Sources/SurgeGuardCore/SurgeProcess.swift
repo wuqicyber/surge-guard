@@ -11,6 +11,11 @@ public struct SurgeProcess: Codable, Equatable {
         self.startedMicroseconds = startedMicroseconds
     }
 
+    public func needsStartupSettle(now: Double, minimumAge: Double = 5) -> Bool {
+        let age = now - (Double(startedSeconds) + Double(startedMicroseconds) / 1_000_000)
+        return age.isFinite && age >= 0 && age < minimumAge
+    }
+
     public static func read(pid: pid_t) throws -> SurgeProcess? {
         guard pid > 1 else { throw GuardError("Invalid process ID") }
         var query: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]

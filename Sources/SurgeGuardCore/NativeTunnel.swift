@@ -76,11 +76,15 @@ public struct NativeTunnelBinding: Equatable {
         return NativeTunnelBinding(provider: provider, descriptor: descriptor, interface: interface, socket: info.soi_so)
     }
 
+    public static func isTransientSocketError(_ code: Int32) -> Bool {
+        code == EBADF || code == ENOENT || code == ENOTSOCK || code == ESRCH
+    }
+
     private static func socket(pid: pid_t, descriptor: Int32) throws -> socket_info? {
         var value = socket_fdinfo()
         let size = proc_pidfdinfo(pid, descriptor, PROC_PIDFDSOCKETINFO,
                                  &value, Int32(MemoryLayout<socket_fdinfo>.size))
-        if size == 0, errno == EBADF || errno == ENOENT { return nil }
+        if size <= 0, isTransientSocketError(errno) { return nil }
         guard size == MemoryLayout<socket_fdinfo>.size else {
             throw GuardError("Cannot inspect native tunnel socket: errno \(errno), size \(size)")
         }

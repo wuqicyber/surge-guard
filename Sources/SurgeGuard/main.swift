@@ -520,6 +520,7 @@ final class Daemon {
             do {
                 try firewall.setLANTCP([])
                 try firewall.setUSBTCP([])
+                try firewall.setAWDLTCP([])
                 try firewall.block()
                 EventLog.write("fail_closed", message: "Block rules verified before restart")
             }

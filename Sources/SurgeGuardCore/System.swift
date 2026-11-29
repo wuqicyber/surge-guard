@@ -18,7 +18,7 @@ public enum Command {
         guard !([executable] + arguments).contains(where: { $0.utf8.contains(0) }) else {
             throw GuardError("Command executable and arguments must not contain NUL characters")
         }
-        guard (input?.utf8.count ?? 0) < 16_384, timeout.isFinite, timeout > 0 else {
+        guard (input?.utf8.count ?? 0) < 131_072, timeout.isFinite, timeout > 0 else {
             throw GuardError("Invalid command input or timeout")
         }
         let invocation = ([executable] + arguments).joined(separator: " ")
@@ -252,6 +252,13 @@ public enum Probe {
         try processCandidates(name: "Surge")
     }
 
+    public static func pcommMayMatch(_ command: String, name: String) -> Bool {
+        guard !command.isEmpty else { return false }
+        if command == name { return true }
+        // XNU p_comm truncates long executable names at 15-16 bytes; short names never truncate.
+        return name.utf8.count > 15 && command.utf8.count >= 15 && name.hasPrefix(command)
+    }
+
     private static func processCandidates(name: String) throws -> [SurgeProcess] {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         for _ in 0..<3 {
@@ -268,16 +275,18 @@ public enum Probe {
                 throw GuardError("Cannot read complete native process inventory: errno \(errno)")
             }
             return try records.prefix(size / MemoryLayout<kinfo_proc>.stride).compactMap { info in
+                guard info.kp_proc.p_stat != SZOMB else { return nil }
                 let command = withUnsafeBytes(of: info.kp_proc.p_comm) {
                     String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
                 }
-                guard !command.isEmpty, name.hasPrefix(command) else { return nil }
+                guard pcommMayMatch(command, name: name) else { return nil }
                 if name != command {
                     // p_comm can truncate a system extension's name; resolve it natively.
                     var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
                     guard proc_pidpath(info.kp_proc.p_pid, &path, UInt32(path.count)) > 0 else {
+                        let failure = errno
                         if try SurgeProcess.read(pid: info.kp_proc.p_pid) == nil { return nil }
-                        throw GuardError("Cannot inspect candidate process path: errno \(errno)")
+                        throw GuardError("Cannot inspect candidate process path: errno \(failure)")
                     }
                     guard URL(fileURLWithPath: String(cString: path)).lastPathComponent == name else { return nil }
                 }

@@ -126,5 +126,13 @@ func nativeTunnelTests() throws {
     if geteuid() != 0 {
         try rejects { _ = try NativeTunnelBinding.read(provider: provider, interface: "utun42") }
     }
+    for transient in [EBADF, ENOENT, ENOTSOCK, ESRCH] {
+        try check(NativeTunnelBinding.isTransientSocketError(transient),
+                  "Transient native socket error \(transient) was not treated as an inventory race")
+    }
+    for fatal in [Int32(0), EPERM, EACCES, EINVAL] {
+        try check(!NativeTunnelBinding.isTransientSocketError(fatal),
+                  "Non-transient native socket error \(fatal) was hidden as an inventory race")
+    }
     print("PASS: native service selection rejects explicit wrong providers, read errors, missing ownership and changed primary bindings")
 }

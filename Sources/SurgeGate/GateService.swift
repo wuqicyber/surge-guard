@@ -176,6 +176,18 @@ func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust) throws -> 
         guard StatusReport.read().state == "blocked" else {
             return .waitingForBlock
         }
+        guard try Probe.startupNetworkReady() else {
+            return .waitingForNetwork
+        }
+        // Wait briefly for a freshly launched Surge to finish startup before requesting a normal quit,
+        // avoiding Surge's crash-recovery relaunch loop during boot.
+        let now = Date().timeIntervalSince1970
+        if try apps.contains(where: { app in
+            guard let identity = try SurgeProcess.read(pid: app.processIdentifier) else { return false }
+            return identity.needsStartupSettle(now: now)
+        }) {
+            return .waitingForBlock
+        }
         if try SystemUpdate.load() != nil || GateUpdate.load()?.paused == true { return .updatePaused }
         for app in apps {
             guard requestSurgeQuit(app, reason: "identity_repair") else { throw GuardError("Surge declined normal quit; dedicated launch cancelled") }

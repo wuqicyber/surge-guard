@@ -35,7 +35,7 @@ printf '%s\n' 'PASS: SwiftBar fresh checks authenticate only the installed root-
 printf '%s\n' '{"event":"gate_state","app":"","message":"1 application(s) pending"}' | .build/release/surge-guard format-logs | /usr/bin/grep -q '剩余 1 个应用'
 sh -n scripts/install-user.sh
 sh -n integrations/swiftbar/surge-guard.5s.sh
-sh -n integrations/swiftbar/surge-guard-action.sh
+/bin/bash -n integrations/swiftbar/surge-guard-action.sh
 /bin/bash integrations/swiftbar/surge-guard-action.sh check-recovery
-sh integrations/swiftbar/surge-guard-action.sh --help
+/bin/bash integrations/swiftbar/surge-guard-action.sh --help
 git diff --check

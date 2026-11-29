@@ -251,7 +251,7 @@ public final class Firewall {
             if try String(contentsOfFile: Policy.anchorPath) == SystemUpdate.suspendedAnchor {
                 try RootFiles.write(Policy.blocked, to: Policy.anchorPath, mode: 0o644)
             }
-            try prepareAttachment()
+            try prepareAttachmentRules()
         }, blockOnFailure: { _ = try block() })
         try block()
     }

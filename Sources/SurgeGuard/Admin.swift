@@ -22,9 +22,8 @@ enum Admin {
         return try StatusReport.serviceLoaded(result)
     }
 
-    static func prepareDedicatedGroup() throws {
+    static func ensureDedicatedGroup() throws -> gid_t {
         try RootFiles.prepareRuntime()
-        try RootFiles.verify(DedicatedEgress.launcher)
         let gid: gid_t
         if let existing = getgrnam(DedicatedEgress.groupName) {
             gid = existing.pointee.gr_gid
@@ -46,6 +45,26 @@ enum Admin {
             try Command.checked("/usr/sbin/dseditgroup", ["-o", "create", "-i", String(gid),
                                                          "-r", "Surge Guard dedicated TCP egress", DedicatedEgress.groupName], timeout: 10)
         }
+        return gid
+    }
+
+    static func installLauncher(from source: String) throws {
+        let gid = try ensureDedicatedGroup()
+        let stagedLauncher = DedicatedEgress.launcher + ".new." + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: stagedLauncher) }
+        try Command.checked("/usr/bin/install", ["-o", "root", "-g", "wheel", "-m", "755", source, stagedLauncher])
+        guard chown(stagedLauncher, 0, gid) == 0, chmod(stagedLauncher, 0o2755) == 0 else {
+            throw GuardError("Cannot set dedicated launcher group/permissions")
+        }
+        var existing = stat()
+        if lstat(DedicatedEgress.launcher, &existing) == 0 { try RootFiles.verify(DedicatedEgress.launcher) }
+        guard rename(stagedLauncher, DedicatedEgress.launcher) == 0 else { throw GuardError("Cannot install Surge launcher") }
+        _ = try DedicatedEgress.group()
+    }
+
+    static func prepareDedicatedGroup() throws {
+        try RootFiles.verify(DedicatedEgress.launcher)
+        let gid = try ensureDedicatedGroup()
         guard chown(DedicatedEgress.launcher, 0, gid) == 0, chmod(DedicatedEgress.launcher, 0o2755) == 0 else {
             throw GuardError("Cannot set dedicated launcher group/permissions")
         }
@@ -103,12 +122,7 @@ enum Admin {
                 let backup = Paths.pfConfig + ".surge-guard.backup"
                 if !FileManager.default.fileExists(atPath: backup) { try RootFiles.write(original, to: backup) }
                 guard rename(stagedBinary, Paths.binary) == 0 else { throw GuardError("Cannot atomically replace installed binary") }
-                let stagedLauncher = DedicatedEgress.launcher + ".new." + UUID().uuidString
-                defer { try? FileManager.default.removeItem(atPath: stagedLauncher) }
-                try Command.checked("/usr/bin/install", ["-o", "root", "-g", "wheel", "-m", "755", launcherSource, stagedLauncher])
-                if FileManager.default.fileExists(atPath: DedicatedEgress.launcher) { try RootFiles.verify(DedicatedEgress.launcher) }
-                guard rename(stagedLauncher, DedicatedEgress.launcher) == 0 else { throw GuardError("Cannot install Surge launcher") }
-                try prepareDedicatedGroup()
+                try installLauncher(from: launcherSource)
                 try RootFiles.write(updated, to: Paths.pfConfig, mode: 0o644)
                 try RootFiles.write(plist, to: Paths.plist, mode: 0o644)
                 if !FileManager.default.fileExists(atPath: Paths.configuration) {

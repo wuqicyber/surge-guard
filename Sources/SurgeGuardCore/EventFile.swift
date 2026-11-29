@@ -4,7 +4,7 @@ import Darwin
 public enum EventFile {
     public static let maximumBytes = 1_048_576
 
-    public static func append(_ record: Data, to path: String, owner: uid_t, lockPath: String) throws {
+    public static func append(_ record: Data, to path: String, owner: uid_t, lockPath: String, lockTimeout: TimeInterval = 0.5) throws {
         let line = record + Data([10])
         guard line.count <= maximumBytes else { throw GuardError("Event exceeds the 1 MiB log limit") }
         func verify(_ fd: Int32) throws -> stat {
@@ -19,7 +19,12 @@ public enum EventFile {
         guard lock >= 0 else { throw GuardError("Cannot open event log lock") }
         defer { close(lock) }
         _ = try verify(lock)
-        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw GuardError("Event log busy") }
+        let deadline = SystemClock.seconds + max(0, lockTimeout)
+        while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EAGAIN else { throw GuardError("Cannot lock event log: errno \(errno)") }
+            guard SystemClock.seconds < deadline else { throw GuardError("Event log busy") }
+            usleep(10_000)
+        }
         var fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw GuardError("Cannot open event log") }
         defer { if fd >= 0 { close(fd) } }

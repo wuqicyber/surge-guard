@@ -72,15 +72,21 @@ enum Recovery {
     static func restore(_ manifest: BackupManifest) throws {
         try validate(manifest)
         for name in manifest.files {
-            let (destination, mode) = destinations[name]!
-            try copy(Paths.backups + "/" + manifest.id + "/" + name, to: destination, mode: mode)
+            let source = Paths.backups + "/" + manifest.id + "/" + name
+            if name == "surge-guard-launch" {
+                try RootFiles.verify(source)
+                try Admin.installLauncher(from: source)
+            } else {
+                let (destination, mode) = destinations[name]!
+                try copy(source, to: destination, mode: mode)
+            }
         }
         if manifest.kind == "update", !manifest.files.contains("surge-guard-launch"),
            FileManager.default.fileExists(atPath: DedicatedEgress.launcher) {
             try RootFiles.verify(DedicatedEgress.launcher)
             try FileManager.default.removeItem(atPath: DedicatedEgress.launcher)
         }
-        if try manifest.files.contains("surge-guard-launch") || Configuration.load().usesPersistentTCP {
+        if try !manifest.files.contains("surge-guard-launch") && Configuration.load().usesPersistentTCP {
             try Admin.prepareDedicatedGroup()
         }
         EventLog.write("backup_restored", level: "warning", message: "Previous local files restored; verify their protection capabilities", details: ["kind": manifest.kind, "backup_id": manifest.id])

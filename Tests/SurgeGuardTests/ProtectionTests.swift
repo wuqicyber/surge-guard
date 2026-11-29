@@ -225,4 +225,40 @@ func protectionTests() throws {
               !Policy.blocked.contains("port 53"), "DHCP renewal widened into an ordinary-user or DNS exception")
     _ = try Command.checked("/sbin/pfctl", ["-n", "-f", "-"], input: Policy.blocked)
     print("PASS: native PF parses root-owned local-source DHCPv4 renewal without opening DNS")
+
+    let maxLAN = (1...64).map { LANTCPBinding(interface: "en0", address: "192.168.1.\($0)") }
+    let largeRules = try Policy.blockedRules(lanTCPBindings: maxLAN)
+    try check(largeRules.utf8.count > 16_384 && largeRules.utf8.count < 131_072,
+              "64 LAN bindings did not exceed the legacy 16 KiB command stdin limit")
+    _ = try Command.checked("/sbin/pfctl", ["-n", "-f", "-"], input: largeRules)
+    try rejects { _ = try Command.run("/usr/bin/true", [], input: String(repeating: "a", count: 131_072)) }
+    print("PASS: Command.run accepts maximum valid LAN PF rulesets via stdin and still rejects oversized input")
+
+    try check(Probe.pcommMayMatch("Surge", name: "Surge") &&
+              Probe.pcommMayMatch("com.nssurge.sur", name: "com.nssurge.surge-mac.ne") &&
+              Probe.pcommMayMatch("com.nssurge.surg", name: "com.nssurge.surge-mac.ne") &&
+              !Probe.pcommMayMatch("", name: "Surge") &&
+              !Probe.pcommMayMatch("S", name: "Surge") &&
+              !Probe.pcommMayMatch("Su", name: "Surge") &&
+              !Probe.pcommMayMatch("co", name: "com.nssurge.surge-mac.ne") &&
+              !Probe.pcommMayMatch("com.nssurge", name: "com.nssurge.surge-mac.ne"),
+              "Candidate p_comm matching accepted unrelated short prefixes or rejected truncated extension names")
+    let freshSurge = SurgeProcess(pid: 4242, startedSeconds: 1_000, startedMicroseconds: 500_000)
+    try check(freshSurge.needsStartupSettle(now: 1_000.5) &&
+              freshSurge.needsStartupSettle(now: 1_005.4) &&
+              !freshSurge.needsStartupSettle(now: 1_005.5) &&
+              !freshSurge.needsStartupSettle(now: 999.0) &&
+              !freshSurge.needsStartupSettle(now: .nan),
+              "Surge startup settle window mishandled fresh, settled or backward-clock timestamps")
+    print("PASS: candidate p_comm truncation bounds and Surge startup settle window behave deterministically")
+
+    let retryLog = directory.appendingPathComponent("retry-events.log").path
+    let retryLock = directory.appendingPathComponent("retry-events.lock").path
+    let heldFD = open(retryLock, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    try check(heldFD >= 0 && flock(heldFD, LOCK_EX | LOCK_NB) == 0, "Cannot prepare event lock contention fixture")
+    try rejects { try EventFile.append(Data("{\"event\":\"timeout\"}".utf8), to: retryLog, owner: getuid(), lockPath: retryLock, lockTimeout: 0.05) }
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) { close(heldFD) }
+    try EventFile.append(Data("{\"event\":\"recovered\"}".utf8), to: retryLog, owner: getuid(), lockPath: retryLock, lockTimeout: 0.5)
+    try check(try String(contentsOfFile: retryLog).contains("\"recovered\""), "EventFile did not recover after brief lock contention")
+    print("PASS: EventFile retries bounded lock contention without dropping events and still fails on timeout")
 }

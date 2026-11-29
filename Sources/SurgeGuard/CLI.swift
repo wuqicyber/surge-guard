@@ -50,6 +50,7 @@ enum CLI {
         let readiness: Readiness
         var session: SessionObservation?
         var reasons: [String]
+        var lanTcpBindings: [LANTCPBinding]?
         var usbTcpBindings: [USBTCPBinding]?
         var awdlTcpBindings: [USBTCPBinding]?
         var localTcpErrors: [String]?
@@ -76,6 +77,7 @@ enum CLI {
                                  readiness: readiness, reasons: readiness.reasons)
         if configuration.allowsLANTCP {
             let inventory = LocalTCPInventory()
+            report.lanTcpBindings = inventory.lan
             report.usbTcpBindings = inventory.usb
             report.awdlTcpBindings = inventory.awdl
             report.localTcpErrors = inventory.errors.isEmpty ? nil : inventory.errors
