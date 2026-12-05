@@ -1,0 +1,20 @@
+AGENTS.md
+  h_debc74f7d1c6f4 1,3,5,7-10,13-22,24,26-29,31,33-40
+CLAUDE.md
+  h_debc74f7d1c6f4 1
+GEMINI.md
+  h_debc74f7d1c6f4 1-3
+docs/contracts.md
+  h_debc74f7d1c6f4 1-57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "2b5e294cfee542c169bfeaae1e43604aa25d9693",
+  "prompts": {},
+  "humans": {
+    "h_debc74f7d1c6f4": {
+      "author": "wuqicyber <62527188+wuqicyber@users.noreply.github.com>"
+    }
+  }
+}
