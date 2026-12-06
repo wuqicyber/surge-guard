@@ -2930,3 +2930,14 @@ Not performed: privileged system Guard upgrade (`sudo .build/release/surge-guard
 blocked on interactive `sudo` password prompt), live PF rule inspection via
 `sudo /Library/PrivilegedHelperTools/surge-guard status`, and live iPhone
 Mirroring end-to-end reconnection acceptance after system Guard deployment.
+
+## 2026-11-27 — Duplicate SwiftBar login launch
+
+- macOS login logs confirmed that the app login item started SwiftBar alongside
+  a legacy user LaunchAgent. Both processes ran the same combined menu plugin.
+- Moved the legacy plist into a private backup outside LaunchAgents and unloaded
+  its job. The app login item was retained. One SwiftBar process remained, and its
+  next scheduled plugin refresh succeeded. Guard and Gate kept their existing
+  processes, and the independent recovery preflight passed.
+
+A new login cycle and visual menu inspection were not performed.
