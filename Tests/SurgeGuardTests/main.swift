@@ -833,7 +833,7 @@ do {
             if [ "$1" = print ] && [ -f '\(directory)/missing-pid' ]; then echo 'state = running'; exit 0; fi
             if [ "$1" = print ] && [ -f '\(directory)/absent' ]; then echo 'Could not find service' >&2; exit 113; fi
             case "$1" in
-              print) if [ -f '\(directory)/stopped' ]; then echo 'Could not find service'; exit 113; fi; echo 'state = running'; if [ -f '\(directory)/restarted' ]; then echo 'pid = 5678'; else echo 'pid = 1234'; fi ;;
+              print) if [ -f '\(directory)/stopped' ]; then echo 'Could not find service'; exit 113; fi; if [ -f '\(directory)/nested' ]; then printf 'system/io.github.surge-guard = {\n\tstate = running\n\tLWCR = {\n\t\t"reqs" => {\n\t\t}\n\t}\n\tresource coalition = {\n\t\tstate = active\n\t\tpid = 999\n\t}\n\tjetsam coalition = {\n\t\tstate = active\n\t}\n\tpid = 1234\n}\n'; else echo 'state = running'; if [ -f '\(directory)/restarted' ]; then echo 'pid = 5678'; else echo 'pid = 1234'; fi; fi ;;
               bootout) touch '\(directory)/stopped' ;;
               kill) touch '\(directory)/restarted' ;;
             esac ;;
@@ -974,6 +974,13 @@ do {
         let refused = try Command.run("/bin/sh", [testScript, "unlock"], timeout: 10)
         try check(refused.status != 0 && !String(contentsOfFile: directory + "/calls").contains("-F rules"), "Recovery cleared rules while old daemon was alive")
         try FileManager.default.removeItem(atPath: directory + "/stuck")
+        try FileManager.default.removeItem(atPath: directory + "/stopped")
+        try "".write(toFile: directory + "/nested", atomically: true, encoding: .utf8)
+        try "".write(toFile: directory + "/calls", atomically: true, encoding: .utf8)
+        let nestedUnlock = try Command.run("/bin/bash", [testScript, "unlock"], timeout: 10)
+        try check(nestedUnlock.status == 0 && String(contentsOfFile: directory + "/calls").contains("kill -0 1234"),
+                  "Independent recovery failed on nested launchctl coalition/LWCR blocks: \(nestedUnlock.combined)")
+        try FileManager.default.removeItem(atPath: directory + "/nested")
         try FileManager.default.removeItem(atPath: directory + "/stopped")
         try "".write(toFile: directory + "/calls", atomically: true, encoding: .utf8)
         let independent = try Command.run("/bin/bash", [testScript, "unlock"], timeout: 10)
@@ -1910,9 +1917,42 @@ do {
     for pids in ["pid = 1", "pid = 123\npid = malformed", "pid = 123\npid = 456"] {
         try rejects { _ = try StatusReport.servicePID(Command.run("/usr/bin/printf", ["state = running\n" + pids + "\n"])) }
     }
-    for malformed in ["", "pid = 123\n", "state = running\nstate = waiting\npid = 123\n", "state = \n"] {
+    for malformed in ["", "pid = 123\n", "state = running\nstate = waiting\npid = 123\n", "state = \n",
+                      "system/io.github.surge-guard = {\n\tstate = running\n\tpid = 123\n",
+                      "system/io.github.surge-guard = {\n\tstate = running\n\tpid = 123\n}\nextra = 1\n"] {
         try rejects { _ = try StatusReport.serviceLoaded(Command.run("/usr/bin/printf", [malformed])) }
     }
+    let nestedRunning = try Command.run("/usr/bin/printf", ["""
+    system/io.github.surge-guard = {
+    \tstate = running
+    \tLWCR = {
+    \t\t"reqs" => {
+    \t\t\t"cdhash" => {
+    \t\t\t}
+    \t\t}
+    \t}
+    \tpid = 123
+    \tresource coalition = {
+    \t\tstate = active
+    \t\tpid = 999
+    \t}
+    \tjetsam coalition = {
+    \t\tstate = active
+    \t}
+    }
+    """])
+    let nestedStopped = try Command.run("/usr/bin/printf", ["""
+    system/io.github.surge-guard = {
+    \tstate = not running
+    \tresource coalition = {
+    \t\tstate = active
+    \t}
+    }
+    """])
+    try check(try StatusReport.servicePID(nestedRunning) == 123 &&
+              StatusReport.serviceLoaded(nestedStopped) &&
+              !StatusReport.serviceRunning(nestedStopped),
+              "Nested launchctl coalition/LWCR blocks broke service status parsing")
     try check(try StatusReport.servicePID(mockService) == 123 && StatusReport.servicePID(waitingJob) == nil,
               "Restart identity was not read from the actual service")
     var mismatchedSnapshot = GuardSnapshot(runId: "fixture", firewallVerifiedUptime: SystemClock.seconds,

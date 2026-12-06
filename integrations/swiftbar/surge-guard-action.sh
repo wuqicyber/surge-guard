@@ -116,14 +116,62 @@ case "$action" in
         exit 0 ;;
 esac
 
+launchctl_top_level() {
+    local field=$1
+    /usr/bin/awk -v field="$field" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    BEGIN { started = 0; has_outer = 0; closed_outer = 0; depth = 0; state_count = 0; pid_count = 0; failed = 0 }
+    {
+        line = trim($0)
+        if (line == "") next
+        if (closed_outer) { failed = 1; exit 1 }
+        if (!started) {
+            started = 1
+            if (line ~ /^[^=[:space:]].*[[:space:]]=[[:space:]]*[{]$/) {
+                has_outer = 1
+                depth = 1
+                next
+            }
+        }
+        if (line == "}") {
+            if (depth <= 0) { failed = 1; exit 1 }
+            depth--
+            if (has_outer && depth == 0) closed_outer = 1
+            next
+        }
+        target = has_outer ? 1 : 0
+        if (depth == target) {
+            if (line ~ /^state =/) {
+                state_count++
+                val = line
+                sub(/^state =[[:space:]]*/, "", val)
+                state = val
+            } else if (line ~ /^pid =/) {
+                pid_count++
+                val = line
+                sub(/^pid =[[:space:]]*/, "", val)
+                pid = val
+            }
+        }
+        if (line ~ /[[:space:]](=|=>)[[:space:]]*[{]$/ || line == "{") depth++
+    }
+    END {
+        if (failed || !started || depth != 0 || (has_outer && !closed_outer) || state_count != 1 || state == "" || pid_count > 1) exit 1
+        print (field == "pid" ? pid : state)
+    }'
+}
+
 service_snapshot() {
     local service_text query_status pid service_state
     if service_text=$(sudo -n /bin/launchctl print "system/$label" 2>&1); then
-        service_state=$(printf '%s\n' "$service_text" | /usr/bin/awk '/^[[:space:]]*state =/ {count++; sub(/^[[:space:]]*state = ?/, ""); state=$0} END {if (count != 1 || state == "") exit 1; print state}') || {
+        service_state=$(printf '%s\n' "$service_text" | launchctl_top_level state) || {
             printf '%s\n' 'Cannot confirm the guard service state; refusing recovery.' >&2
             return 1
         }
-        pid=$(printf '%s\n' "$service_text" | /usr/bin/awk '/^[[:space:]]*pid =/ {print $3}')
+        pid=$(printf '%s\n' "$service_text" | launchctl_top_level pid) || {
+            printf '%s\n' 'Cannot confirm the guard service PID; refusing recovery.' >&2
+            return 1
+        }
         case "$pid" in
             '')
                 if [ "$service_state" = running ]; then

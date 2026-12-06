@@ -2941,3 +2941,59 @@ Mirroring end-to-end reconnection acceptance after system Guard deployment.
   processes, and the independent recovery preflight passed.
 
 A new login cycle and visual menu inspection were not performed.
+
+## 2026-12-06 — macOS 27.2.1 deployment preflight for 9310323
+
+- Built main commit `9310323` from a separate checkout on macOS 27.2.1
+  (26B131), arm64, with Swift 5.10. `./scripts/check.sh` exited 0,
+  including live native route lookup parity. Surge 6.13.0 reported Enhanced
+  Mode on, its profile set `vif-lockdown = true`, and all four reject routes
+  were present.
+- The system and GUI `launchctl print` responses each contained one top-level
+  `state = running` and two nested coalition `state = active` fields. The
+  candidate Guard reported `unknown` with `Service has no unique state`, the
+  candidate Gate status exited 1, and the candidate recovery parser rejected
+  the same output. The restored recovery parser accepted `running` for both
+  responses when exercised without running any recovery command.
+- Menu-only installation and the native `flock` preflight succeeded. Restored
+  the previous renderer and recovery action from their verified backup after
+  reproducing the status regression. The combined plugin rendered one verified
+  PF allow section and one independent emergency action with exit 0 and no
+  stderr. The plugin and system policy matched their initial SHA-256 values.
+- The existing Guard reported `allowed` with `persistent_tcp_egress`. Gate
+  was fresh and ready with the dedicated group verified, and the installed
+  launcher remained `2755 root:_surge_guard`. Installed `observe-egress
+  --json` exited 0. All five installed artifact hashes differed from the
+  candidate after restoring the prior user menu files.
+
+The system Guard and user Gate upgrades were held. A running candidate Guard,
+candidate Gate, candidate menu dual-defense status, live emergency unlock,
+login/reboot behavior, and packet-level enforcement were untested.
+
+### Compatibility build based on 9310323
+
+- Applied the existing local launchd parser and regression fixtures to the
+  Swift status reader and independent shell recovery action. Retained the
+  existing restricted Apple USB NCM interface exclusion in the same build.
+- `./scripts/check.sh` exited 0. Both rebuilt executables read the installed
+  services' current status as expected (`allowed` and fresh `ready`). The
+  shell recovery parser read the real top-level state and PID for both jobs.
+- Installed the compatibility build's renderer and recovery action with
+  `--menu-only`. Their SHA-256 values matched the build and source. The installed
+  native `flock` preflight passed, and the existing combined plugin rendered
+  verified PF allow and an independent emergency entry with exit 0 and no stderr.
+- The noninteractive system install attempt stopped at sudo authentication.
+  After an interactive install, the system Guard had a new PID and reported
+  verified allow with `persistent_tcp_egress` and VIF Lockdown `active` (4/4).
+  Installed Gate as the normal user. Its new PID reported fresh `ready` and
+  a verified dedicated group.
+- All five installed artifact SHA-256 values matched their checked build or
+  source. The launcher was `2755 root:_surge_guard`, and policy bytes matched
+  the pre-upgrade SHA-256. Installed `observe-egress --json` exited 0 with
+  parseable output. The combined plugin was byte-for-byte unchanged and
+  rendered verified PF allow, dual defense (4/4), and one emergency action
+  with exit 0 and no stderr. No duplicate Guard plugin or legacy SwiftBar
+  LaunchAgent was present.
+
+Live single-layer transition, emergency unlock, logout/reboot, and packet-level
+enforcement were outside this read-only post-upgrade acceptance.
