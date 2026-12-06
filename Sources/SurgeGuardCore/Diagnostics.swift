@@ -44,12 +44,14 @@ public struct GuardSnapshot: Codable {
     public var localTcpErrors: [String]?
     public var capabilities: [String]? = ["os_update_v1"]
     public var systemUpdateId: UUID?
+    public var vifLockdown: VIFLockdownStatus?
 
     public init(runId: String, firewallVerifiedUptime: Double, allowed: Bool, configurationMode: String,
                 readiness: Readiness?, session: SessionObservation?, reasons: [String],
                 enforcement: String = "surge_readiness_gate", lanTcpEnabled: Bool? = nil, lanTcpBindings: [LANTCPBinding]? = nil,
                 systemUpdateId: UUID? = nil, usbTcpBindings: [USBTCPBinding]? = nil, localTcpErrors: [String]? = nil,
-                sessionCheckedUptime: Double? = nil, awdlTcpBindings: [USBTCPBinding]? = nil) {
+                sessionCheckedUptime: Double? = nil, awdlTcpBindings: [USBTCPBinding]? = nil,
+                vifLockdown: VIFLockdownStatus? = nil) {
         bootId = SystemClock.bootID
         self.runId = runId
         pid = getpid()
@@ -71,6 +73,7 @@ public struct GuardSnapshot: Codable {
         self.usbTcpBindings = usbTcpBindings
         self.awdlTcpBindings = awdlTcpBindings
         self.localTcpErrors = localTcpErrors
+        self.vifLockdown = vifLockdown
     }
 
     public func fresh(boot: String = SystemClock.bootID, now: Double = SystemClock.seconds) -> Bool {

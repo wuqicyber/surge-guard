@@ -2,6 +2,8 @@
 # This script runs as the user. Only fixed system/installed commands use sudo.
 set -euo pipefail
 guard_bin=/Library/PrivilegedHelperTools/surge-guard
+public_state_dir="/Library/Application Support/SurgeGuard"
+route_bin=/sbin/route
 label=io.github.surge-guard
 action=${1:---help}
 # lockf is absent on some supported macOS releases; use system Perl native flock.
@@ -11,9 +13,12 @@ use warnings;
 $ENV{PATH} = "/usr/bin:/bin:/usr/sbin:/sbin";
 die "Native flock unavailable\n" unless $Config::Config{d_flock} eq "define";
 clock_gettime(CLOCK_MONOTONIC);
+my $public_dir;
 if (@ARGV) {
-    die "Invalid recovery arguments\n" unless @ARGV == 1 && $ARGV[0] eq "--check";
-    exit 0;
+    if (@ARGV == 1 && $ARGV[0] eq "--check") { exit 0; }
+    die "Invalid recovery arguments\n" unless @ARGV == 2 && $ARGV[0] eq "--public-state-dir";
+    die "Invalid public state directory\n" unless $ARGV[1] =~ m{\A(/[A-Za-z0-9._/ +-]+)\z} && $1 !~ m{(?:^|/)\.\.(?:/|$)};
+    $public_dir = $1;
 }
 die "Root required\n" unless $> == 0;
 my @info = lstat("/private/var/db/surge-guard");
@@ -37,6 +42,34 @@ die "Guard service absence not confirmed under lock; refusing to clear rules\n"
 system("/sbin/pfctl", "-a", "io.github.surge-guard", "-F", "rules") == 0 or die "Cannot clear guard rules\n";
 my $rules = qx(/sbin/pfctl -a io.github.surge-guard -sr);
 die "Guard anchor empty state not verified\n" unless $? == 0 && $rules !~ /\S/;
+if (defined $public_dir) {
+    my @pub = lstat($public_dir);
+    if (@pub && S_ISDIR($pub[2]) && $pub[4] == $> && ($pub[2] & 022) == 0 && -x "/usr/sbin/sysctl") {
+        my $boot = qx(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null);
+        chomp($boot) if defined $boot;
+        if ($? == 0 && defined($boot) && $boot =~ m{\A([A-Za-z0-9-]{8,128})\z}) {
+            my $boot_id = $1;
+            my $status_path = "$public_dir/status.json";
+            my @st = lstat($status_path);
+            if (@st && S_ISREG($st[2]) && $st[4] == $>) {
+                unlink($status_path);
+            }
+            my $marker_path = "$public_dir/unlocked.json";
+            my @mk = lstat($marker_path);
+            if (!@mk || (S_ISREG($mk[2]) && $mk[4] == $>)) {
+                my $tmp = sprintf("%s/.unlocked.json.tmp.%d.%d", $public_dir, $$, int(rand(1000000000)));
+                if (sysopen(my $fh, $tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644)) {
+                    if (chmod(0644, $fh) && print({$fh} "{\"boot_id\":\"$boot_id\"}\n") && close($fh)) {
+                        rename($tmp, $marker_path) or unlink($tmp);
+                    } else {
+                        close($fh);
+                        unlink($tmp);
+                    }
+                }
+            }
+        }
+    }
+}
 '
 recovery_lock() {
     /usr/bin/perl -T -MConfig -MFcntl=:flock,:DEFAULT,:mode -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e "$recovery_lock_program" -- "$@"
@@ -183,10 +216,35 @@ if [ "$action" = unlock ]; then
         printf '%s\n' 'Guard service is still loaded; refusing to clear rules.' >&2
         exit 1
     fi
-    # Keep both locks through service recheck, own-anchor clearing and empty verification.
-    sudo -n /usr/bin/perl -T -MConfig -MFcntl=:flock,:DEFAULT,:mode -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e "$recovery_lock_program"
+    sudo -n /usr/bin/perl -T -MConfig -MFcntl=:flock,:DEFAULT,:mode -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e "$recovery_lock_program" -- --public-state-dir "$public_state_dir"
     /usr/bin/logger -t surge-guard 'SurgeGuard manual_unlock: independent recovery verified the service absent and own anchor empty; protection off at verification; Start/End maintenance restores protection. Cached status is not live PF verification.'
     printf '%s\n' 'Verified: guard service stopped and its anchor empty. Protection is OFF. Use End maintenance if a system-update request exists; otherwise use Start guard to re-arm.'
+    if [ -x "$route_bin" ]; then
+        vif_lockdown_warn=0
+        for spec in "v4:0.0.0.0/1" "v4:128.0.0.0/1" "v6:::/1" "v6:8000::/1"; do
+            family=${spec%%:*}
+            target=${spec#*:}
+            if [ "$family" = v4 ]; then
+                route_out=$("$route_bin" -n get -net "$target" 2>/dev/null || true)
+                expected_mask='mask: 128.0.0.0'
+            else
+                route_out=$("$route_bin" -n get -inet6 -net "$target" 2>/dev/null || true)
+                expected_mask='mask: 8000::'
+            fi
+            case "$route_out" in
+                *'interface: lo0'*)
+                    case "$route_out" in
+                        *"$expected_mask"*)
+                            case "$route_out" in
+                                *REJECT*) vif_lockdown_warn=1; break ;;
+                            esac ;;
+                    esac ;;
+            esac
+        done
+        if [ "$vif_lockdown_warn" -eq 1 ]; then
+            printf '%s\n' 'WARNING: Surge VIF Lockdown kernel reject routes (lo0/REJECT) remain active in the routing table and will keep blocking traffic until Surge Enhanced Mode recovers, you choose Release / 解除 in Surge menu bar, or you restart this Mac.'
+        fi
+    fi
     exit 0
 fi
 if [ "$modern" -eq 1 ]; then exec sudo "$guard_bin" "$action"; fi

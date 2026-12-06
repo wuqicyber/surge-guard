@@ -134,6 +134,7 @@ do {
     try protectionTests()
     try addressHistoryTests()
     try nativeTunnelTests()
+    try vifLockdownTests()
     let gateActions = ["install", "setup", "run", "start", "stop", "restart", "uninstall", "edit-config", "update-pause", "update-resume"]
     for action in gateActions {
         try check(try GateCommand.action([action]) == action, "Valid Gate action rejected")
@@ -866,6 +867,7 @@ do {
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         var script = try String(contentsOf: project.appendingPathComponent("integrations/swiftbar/surge-guard-action.sh"))
         script = script.replacingOccurrences(of: "guard_bin=/Library/PrivilegedHelperTools/surge-guard", with: "guard_bin='\(directory)/guard'")
+        script = script.replacingOccurrences(of: "public_state_dir=\"/Library/Application Support/SurgeGuard\"", with: "public_state_dir='\(directory)'")
         for tool in ["launchctl", "kill", "sleep", "pfctl", "tail", "perl", "logger"] {
             let original = tool == "pfctl" ? "/sbin/pfctl" : ["tail", "perl", "logger"].contains(tool) ? "/usr/bin/" + tool : "/bin/" + tool
             script = script.replacingOccurrences(of: original, with: "\(directory)/\(tool)")

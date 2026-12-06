@@ -49,7 +49,7 @@ public enum Policy {
 
     // Only local link configuration is exempt. No DNS, APNs, VPN endpoint,
     // captive-portal, general LAN, or general ICMP exception is granted.
-    public static let blocked = """
+    public static let linkLocalExceptions = """
     pass out on ! lo0 inet proto udp from any port 68 to 255.255.255.255 port 67 tag SG_LINK no state
     pass out on ! lo0 inet proto udp from (self) port 68 to any port 67 user root tag SG_LINK no state
     pass in on ! lo0 inet proto udp from any port 67 to any port 68 tag SG_LINK no state
@@ -63,6 +63,10 @@ public enum Policy {
     pass out on ! lo0 inet6 proto icmp6 from fe80::/10 to ff02::1 icmp6-type 136 code 0 tag SG_LINK no state
     pass in on ! lo0 inet6 proto icmp6 from { ::/128, fe80::/10 } to any icmp6-type 135 code 0 tag SG_LINK no state
     pass in on ! lo0 inet6 proto icmp6 from fe80::/10 to any icmp6-type 136 code 0 tag SG_LINK no state
+
+    """
+
+    public static let blocked = linkLocalExceptions + """
     block drop quick on ! lo0 all ! tagged SG_LINK label "surge-guard-block"
 
     """
@@ -74,18 +78,31 @@ public enum Policy {
     }
 
     public static func persistentTCP(group: UInt32, interface: String, lanTCPBindings: [LANTCPBinding] = [],
-                                     usbTCPBindings: [USBTCPBinding] = [], awdlTCPBindings: [USBTCPBinding] = []) throws -> String {
+                                     usbTCPBindings: [USBTCPBinding] = [], awdlTCPBindings: [USBTCPBinding] = [],
+                                     includeUDP: Bool = false) throws -> String {
         guard (60_000...60_999).contains(group), interface.hasPrefix("utun"),
               interface.count > 4, interface.count < 16,
               interface.dropFirst(4).allSatisfy({ $0.isASCII && $0.isNumber }) else {
             throw GuardError("Invalid dedicated egress group or verified Surge interface")
         }
+        let local = try LANTCP.rules(bindings: lanTCPBindings) + USBTCP.rules(bindings: usbTCPBindings) +
+            AWDLTCP.rules(bindings: awdlTCPBindings)
         // Bind VIF states to that interface; they must not authorize physical egress after route changes.
-        return try LANTCP.rules(bindings: lanTCPBindings) + USBTCP.rules(bindings: usbTCPBindings) +
-            AWDLTCP.rules(bindings: awdlTCPBindings) + """
+        guard includeUDP else {
+            return local + """
+            pass out quick on \(interface) inet proto tcp from 198.18.0.1 to any keep state (if-bound) label "surge-guard-vif"
+            pass out quick on ! lo0 proto tcp all group \(group) keep state (if-bound) label "surge-guard-egress"
+            block drop quick on ! lo0 proto tcp all label "surge-guard-tcp-block"
+
+            """
+        }
+        return local + linkLocalExceptions + """
         pass out quick on \(interface) inet proto tcp from 198.18.0.1 to any keep state (if-bound) label "surge-guard-vif"
+        pass out quick on \(interface) inet proto udp from 198.18.0.1 to any keep state (if-bound) label "surge-guard-vif-udp"
         pass out quick on ! lo0 proto tcp all group \(group) keep state (if-bound) label "surge-guard-egress"
+        pass out quick on ! lo0 proto udp all group \(group) keep state (if-bound) label "surge-guard-egress-udp"
         block drop quick on ! lo0 proto tcp all label "surge-guard-tcp-block"
+        block drop quick on ! lo0 proto udp all ! tagged SG_LINK label "surge-guard-udp-block"
 
         """
     }

@@ -175,6 +175,7 @@ public struct GateStatusReport: Decodable {
         case "waiting": return "🟠 等待网络门禁"
         case "waiting_network": return "🟠 等待 macOS 主网络就绪"
         case "waiting_identity": return "🟠 等待阻断以修复身份"
+        case "waiting_vif_lockdown_quit": return "🟠 等待确认 Surge 退出（VIF 锁定）"
         case "update_pausing": return "🟠 暂停确认中 · 等待启动请求结束"
         case "launch_pending": return "🟠 启动请求尚未结束"
         case "launch_recovery_required": return "🔴 启动结果未知 · 需确认恢复"

@@ -58,8 +58,18 @@ enum SystemUpdateAdmin {
         }
         try Admin.start()
         try waitForVerification(record)
-        EventLog.write("system_update_active", level: "warning", message: "Own disk/live rules verified empty; protection suspended across reboot until explicit os-update-end", details: ["request_id": record.id.uuidString, "backup_id": record.backupID])
+        let vifLockdown = try? Probe.vifLockdownStatus()
+        let lockdownState = vifLockdown?.state.rawValue ?? "unknown"
+        EventLog.write("system_update_active", level: "warning",
+                       message: "Own disk/live rules verified empty; protection suspended across reboot until explicit os-update-end",
+                       details: ["request_id": record.id.uuidString, "backup_id": record.backupID,
+                                 "vif_lockdown_state": lockdownState])
         print("VERIFIED MAINTENANCE: SurgeGuard protection is suspended for ALL applications, including across reboots. Complete or cancel macOS updating, then run sudo \(Paths.binary) os-update-end. Surge was not quit; other PF anchors and policy are unchanged.")
+        if vifLockdown?.anyInstalled == true {
+            print("WARNING: Surge VIF Lockdown (\(lockdownState)) kernel reject routes are active. Turn off or release Surge VIF Lockdown before running macOS Software Update so a Surge exit during the update cannot block Apple's installer.")
+        } else if vifLockdown == nil {
+            print("NOTE: Unable to inspect Surge VIF Lockdown kernel routes; verify Surge VIF Lockdown is disabled before starting macOS Software Update.")
+        }
     }
 
     static func end() throws {

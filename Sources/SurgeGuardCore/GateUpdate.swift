@@ -38,7 +38,19 @@ public struct GateUpdate: Codable, Equatable {
 
     public func acknowledged(by update: GateUpdate?, state: String, fresh: Bool) -> Bool {
         fresh && update == self && (paused ? state == "update_paused" :
-            ["ready", "restoring", "waiting", "waiting_network", "waiting_identity", "unknown"].contains(state))
+            ["ready", "restoring", "waiting", "waiting_network", "waiting_identity", "waiting_vif_lockdown_quit", "unknown"].contains(state))
+    }
+}
+
+public enum GateVIFLockdownPolicy {
+    public enum IdentityRepairQuitMode: Equatable { case normal, promptAware }
+
+    public static func shouldDeferSurgeQuitForOSPowerAction(vifLockdown: VIFLockdownStatus?) -> Bool {
+        vifLockdown?.anyInstalled == true
+    }
+
+    public static func identityRepairQuitMode(vifLockdown: VIFLockdownStatus?) -> IdentityRepairQuitMode {
+        vifLockdown?.anyInstalled == true ? .promptAware : .normal
     }
 }
 

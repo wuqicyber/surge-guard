@@ -452,15 +452,17 @@ public final class Firewall {
         return (rulesLoaded, cleared)
     }
 
-    public func allow(group: UInt32? = nil, interface: String? = nil) throws {
-        guard group != nil || (lanTCPBindings.isEmpty && usbTCPBindings.isEmpty && awdlTCPBindings.isEmpty) else {
-            throw GuardError("Local TCP exceptions require persistent TCP enforcement")
+    public func allow(group: UInt32? = nil, interface: String? = nil, includeUDP: Bool = false) throws {
+        guard group != nil || (!includeUDP && lanTCPBindings.isEmpty && usbTCPBindings.isEmpty && awdlTCPBindings.isEmpty) else {
+            throw GuardError(includeUDP ? "Persistent UDP enforcement requires persistent TCP enforcement" :
+                                "Local TCP exceptions require persistent TCP enforcement")
         }
         try ensureEnabled()
         if let group {
             guard let interface else { throw GuardError("Persistent TCP policy needs a verified Surge interface") }
             let rules = try Policy.persistentTCP(group: group, interface: interface, lanTCPBindings: lanTCPBindings,
-                                                 usbTCPBindings: usbTCPBindings, awdlTCPBindings: awdlTCPBindings)
+                                                 usbTCPBindings: usbTCPBindings, awdlTCPBindings: awdlTCPBindings,
+                                                 includeUDP: includeUDP)
             try Command.checked("/sbin/pfctl", ["-a", Policy.anchor, "-f", "-"], input: rules, timeout: 5)
         } else {
             try Command.checked("/sbin/pfctl", ["-a", Policy.anchor, "-F", "rules"], timeout: 5)
@@ -472,6 +474,14 @@ public final class Firewall {
                   actual.contains("surge-guard-egress"), actual.contains("surge-guard-vif"),
                   actual.contains("if-bound") else {
                 throw GuardError("Persistent TCP rules were not verified")
+            }
+            if includeUDP {
+                guard actual.contains("surge-guard-vif-udp"),
+                      actual.contains("surge-guard-egress-udp"),
+                      actual.contains("surge-guard-udp-block"),
+                      actual.contains("SG_LINK") else {
+                    throw GuardError("Persistent UDP rules were not verified")
+                }
             }
             try verifyLANTCP(actual)
             try verifyUSBTCP(actual)

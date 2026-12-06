@@ -408,79 +408,16 @@ public enum Probe {
         return binding
     }
 
-    /// Queries the kernel IPv4 routing table via PF_ROUTE RTM_GET without spawning a subprocess.
+    /// Queries the kernel IPv4 default route via PF_ROUTE RTM_GET without spawning a subprocess.
     public static func defaultIPv4Interface() throws -> String? {
-        let fd = socket(PF_ROUTE, SOCK_RAW, AF_UNSPEC)
-        guard fd >= 0 else { throw GuardError("Cannot open routing socket: errno \(errno)") }
-        defer { close(fd) }
-        let flags = fcntl(fd, F_GETFL)
-        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
-            throw GuardError("Cannot configure routing socket")
-        }
-        let headerSize = MemoryLayout<rt_msghdr>.size
-        let addrSize = MemoryLayout<sockaddr_in>.size
-        let totalSize = headerSize + 2 * addrSize
-        var header = rt_msghdr()
-        header.rtm_msglen = UInt16(totalSize)
-        header.rtm_version = UInt8(RTM_VERSION)
-        header.rtm_type = UInt8(RTM_GET)
-        header.rtm_addrs = RTA_DST | RTA_NETMASK
-        let pid = getpid()
-        let seq: Int32 = 1
-        header.rtm_pid = pid
-        header.rtm_seq = seq
-        var destination = sockaddr_in()
-        destination.sin_len = UInt8(addrSize)
-        destination.sin_family = sa_family_t(AF_INET)
-        var netmask = sockaddr_in()
-        netmask.sin_len = UInt8(addrSize)
-        netmask.sin_family = sa_family_t(AF_INET)
-        var message = [UInt8](repeating: 0, count: totalSize)
-        message.withUnsafeMutableBytes { raw in
-            raw.storeBytes(of: header, as: rt_msghdr.self)
-            raw.storeBytes(of: destination, toByteOffset: headerSize, as: sockaddr_in.self)
-            raw.storeBytes(of: netmask, toByteOffset: headerSize + addrSize, as: sockaddr_in.self)
-        }
-        var sent = -1
-        repeat {
-            sent = message.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, totalSize) }
-        } while sent < 0 && errno == EINTR
-        if sent < 0 {
-            if errno == ESRCH { return nil }
-            throw GuardError("Cannot query IPv4 default route: errno \(errno)")
-        }
-        guard sent == totalSize else { throw GuardError("Incomplete routing socket request") }
-        var buffer = [UInt8](repeating: 0, count: 2048)
-        let deadline = SystemClock.seconds + 0.5
-        while true {
-            let now = SystemClock.seconds
-            guard now < deadline else { throw GuardError("IPv4 default route query timed out") }
-            let remainingMs = Int32(max(1, ceil((deadline - now) * 1000)))
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pfd, 1, remainingMs)
-            if ready < 0 {
-                if errno == EINTR { continue }
-                throw GuardError("Cannot wait for routing reply: errno \(errno)")
-            }
-            guard ready > 0 else { throw GuardError("IPv4 default route query timed out") }
-            let count = Darwin.read(fd, &buffer, buffer.count)
-            if count < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                throw GuardError("Cannot read routing reply: errno \(errno)")
-            }
-            guard count >= headerSize else { continue }
-            let reply = buffer.withUnsafeBytes { $0.load(as: rt_msghdr.self) }
-            guard reply.rtm_version == UInt8(RTM_VERSION), reply.rtm_type == UInt8(RTM_GET),
-                  reply.rtm_pid == pid, reply.rtm_seq == seq else { continue }
-            if reply.rtm_errno == ESRCH { return nil }
-            guard reply.rtm_errno == 0 else {
-                throw GuardError("IPv4 default route lookup failed: errno \(reply.rtm_errno)")
-            }
-            guard Int32(reply.rtm_flags) & RTF_UP != 0, reply.rtm_index > 0 else { return nil }
-            var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-            guard if_indextoname(UInt32(reply.rtm_index), &name) != nil else { return nil }
-            return String(cString: name)
-        }
+        guard let result = try RoutingTable.lookupIPv4(destination: "0.0.0.0", netmask: "0.0.0.0"),
+              result.isUp, !result.isBlockedRoute else { return nil }
+        return result.interface
+    }
+
+    /// Queries the kernel routing table for Surge VIF Lockdown's four /1 reject routes.
+    public static func vifLockdownStatus() throws -> VIFLockdownStatus {
+        try RoutingTable.vifLockdownStatus()
     }
 
     public static func connectionLossReason(_ status: SCNetworkConnectionStatus) -> String? {
@@ -505,17 +442,17 @@ public enum Probe {
 
     public static func readiness(trustedProcess: Bool? = nil, store: SCDynamicStore? = nil,
                                  addresses currentAddresses: [InterfaceAddress]? = nil,
-                                 defaultRoute: () throws -> String? = defaultIPv4Interface) throws -> Readiness {
+                                 ownsPublicIPv4: (String) throws -> Bool = { try RoutingTable.publicIPv4Owned(by: $0) }) throws -> Readiness {
         var trust = SurgeProcessTrust()
         return try readiness(trustedProcess: trustedProcess, store: store, addresses: currentAddresses,
-                             kernelTrust: &trust, defaultRoute: defaultRoute)
+                             kernelTrust: &trust, ownsPublicIPv4: ownsPublicIPv4)
     }
 
     /// Evaluates native readiness checks while reusing caller-owned store, address inventory and kernel trust cache.
     public static func readiness(trustedProcess: Bool? = nil, store: SCDynamicStore? = nil,
                                  addresses currentAddresses: [InterfaceAddress]? = nil,
                                  kernelTrust: inout SurgeProcessTrust,
-                                 defaultRoute: () throws -> String? = defaultIPv4Interface) throws -> Readiness {
+                                 ownsPublicIPv4: (String) throws -> Bool = { try RoutingTable.publicIPv4Owned(by: $0) }) throws -> Readiness {
         guard let activeStore = store ?? SCDynamicStoreCreate(nil, "surge-guard.probe" as CFString, nil, nil) else {
             throw GuardError("Cannot open SystemConfiguration store")
         }
@@ -540,10 +477,10 @@ public enum Probe {
         let vifUp = interface.hasPrefix("utun") && interfaceList.contains {
             $0.name == interface && $0.up && $0.address == "198.18.0.1"
         }
-        let routeInterface = try defaultRoute()
+        let ownsRoute = try !interface.isEmpty && ownsPublicIPv4(interface)
         return Readiness(trustedProcess: try trustedProcess ?? trustedSurgeRunning(), surgeService: serviceConnection != nil,
                          connected: connected, vifUp: vifUp,
-                         ownsDefaultRoute: !interface.isEmpty && routeInterface == interface,
+                         ownsDefaultRoute: ownsRoute,
                          ipv6Safe: Policy.ipv6Safe(primaryInterface: ipv6Interface, surgeInterface: interface))
     }
 }

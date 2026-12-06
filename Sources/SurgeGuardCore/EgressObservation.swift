@@ -98,6 +98,10 @@ public struct EgressObservation: Codable {
         observation.sampleCompletedUptime = SystemClock.seconds
         observation.guardStateDuringSample = "unknown"
         for index in observation.flows.indices {
+            if observation.flows[index].pid == 0 {
+                observation.flows[index].processKind = "kernel"
+                continue
+            }
             var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
             if proc_pidpath(observation.flows[index].pid, &path, UInt32(path.count)) > 0 {
                 let executable = String(cString: path)
@@ -127,10 +131,15 @@ public struct EgressObservation: Codable {
             deltaRows += 1
             if !fields[0].contains("<->") {
                 guard fields[1].isEmpty, let dot = fields[0].lastIndex(of: "."),
-                      let parsed = Int32(fields[0][fields[0].index(after: dot)...]), parsed > 0 else {
+                      let parsed = Int32(fields[0][fields[0].index(after: dot)...]) else {
                     throw GuardError("Unrecognized nettop process row")
                 }
-                pid = parsed; process = String(fields[0][..<dot]); continue
+                let name = String(fields[0][..<dot])
+                // macOS nettop emits kernel_task.0 for kernel-owned sockets; reject arbitrary PID 0 rows.
+                guard parsed > 0 || (parsed == 0 && name == "kernel_task") else {
+                    throw GuardError("Unrecognized nettop process row")
+                }
+                pid = parsed; process = name; continue
             }
             guard let pid else { throw GuardError("Nettop socket has no owning process") }
             guard pid != surgePID, fields[1] != surgeInterface, fields[1] != "lo0" else { continue }

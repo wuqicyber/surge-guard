@@ -52,6 +52,9 @@ final class Daemon {
     var lastLocalInventoryAddresses: [InterfaceAddress]?
     var lastLocalInventory: LocalTCPInventory?
     var nextLocalInventoryAudit: Double = 0
+    var lastVIFLockdown: VIFLockdownStatus?
+    var lastPublishedVIFLockdown: VIFLockdownStatus?
+    var lastVIFLockdownProbeFailure = ""
 
     init() throws {
         lock = try RuntimeLock()
@@ -267,6 +270,30 @@ final class Daemon {
         providerExitSource = nil
     }
 
+    func probeVIFLockdown() -> VIFLockdownStatus? {
+        do {
+            let status = try Probe.vifLockdownStatus()
+            lastVIFLockdownProbeFailure = ""
+            if status != lastVIFLockdown {
+                EventLog.write("vif_lockdown_changed",
+                               message: "Surge VIF Lockdown kernel routes are \(status.state.rawValue)",
+                               details: ["run_id": runID, "state": status.state.rawValue,
+                                         "ipv4_lower": status.ipv4Lower, "ipv4_upper": status.ipv4Upper,
+                                         "ipv6_lower": status.ipv6Lower, "ipv6_upper": status.ipv6Upper])
+                lastVIFLockdown = status
+            }
+            return status
+        } catch {
+            let reason = String(describing: error)
+            if reason != lastVIFLockdownProbeFailure {
+                EventLog.write("vif_lockdown_probe_failed", level: "warning", message: reason,
+                               details: ["run_id": runID, "impact": "vif_lockdown_status_unavailable; firewall_policy_unchanged"])
+                lastVIFLockdownProbeFailure = reason
+            }
+            return nil
+        }
+    }
+
     func reconcile(forceFirewallAudit: Bool = false, lossReason: String? = nil, detectedAt: Double? = nil) {
         defer { surgeExitDetectedAt = nil }
         do {
@@ -279,11 +306,14 @@ final class Daemon {
                     firewallVerified = SystemClock.seconds
                 }
                 if SystemClock.seconds >= nextPublish {
+                    let vifLockdown = probeVIFLockdown()
                     let snapshot = GuardSnapshot(runId: runID, firewallVerifiedUptime: firewallVerified, allowed: false,
                                                  configurationMode: "maintenance", readiness: nil, session: nil,
                                                  reasons: ["System update maintenance; all applications may connect directly"],
-                                                 enforcement: "os_update_maintenance", systemUpdateId: maintenance.id)
+                                                 enforcement: "os_update_maintenance", systemUpdateId: maintenance.id,
+                                                 vifLockdown: vifLockdown)
                     try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644)
+                    lastPublishedVIFLockdown = vifLockdown
                     nextPublish = SystemClock.seconds + 1
                 }
                 return
@@ -341,6 +371,7 @@ final class Daemon {
             var probeFailure: String?
             do { observation = try Probe.readiness(trustedProcess: surgeProcessTrusted(), store: store, addresses: currentAddresses, kernelTrust: &kernelTrust) }
             catch { observation = nil; probeFailure = String(describing: error) }
+            let vifLockdown = probeVIFLockdown()
             var reasons = observation?.reasons ?? ["readiness_probe_failed: \(probeFailure ?? "unknown error")"]
             if let loss, !reasons.contains(loss) { reasons.append(loss) }
             var config: Configuration?
@@ -468,7 +499,7 @@ final class Daemon {
             let ready = reasons.isEmpty && observation?.ready == true && config != nil
             if ready != allowed || (ready && localBindingsChanged) {
                 if ready {
-                    try firewall.allow(group: egressGroup, interface: surgeInterface)
+                    try firewall.allow(group: egressGroup, interface: surgeInterface, includeUDP: config?.usesPersistentUDP == true)
                     allowedInterface = surgeInterface
                 }
                 else { try firewall.block() }
@@ -476,7 +507,7 @@ final class Daemon {
                 firewallVerified = SystemClock.seconds
             }
             let reason = ready ? "allowed" : reasons.joined(separator: "; ")
-            if reason != lastReason || SystemClock.seconds >= nextPublish {
+            if reason != lastReason || vifLockdown != lastPublishedVIFLockdown || SystemClock.seconds >= nextPublish {
                 let snapshot = GuardSnapshot(runId: runID, firewallVerifiedUptime: firewallVerified, allowed: allowed,
                                              configurationMode: config?.mode ?? "invalid", readiness: observation, session: session, reasons: reasons,
                                              enforcement: config?.enforcement ?? "surge_readiness_gate",
@@ -484,8 +515,10 @@ final class Daemon {
                                              systemUpdateId: systemUpdate?.id, usbTcpBindings: firewall.usbTCPBindings,
                                              localTcpErrors: localTCPFailures.isEmpty ? nil : localTCPFailures,
                                              sessionCheckedUptime: session == nil ? nil : sessionChecked,
-                                             awdlTcpBindings: firewall.awdlTCPBindings)
+                                             awdlTcpBindings: firewall.awdlTCPBindings,
+                                             vifLockdown: vifLockdown)
                 try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644)
+                lastPublishedVIFLockdown = vifLockdown
                 nextPublish = SystemClock.seconds + 1
             }
             if reason != lastReason {

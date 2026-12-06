@@ -33,6 +33,9 @@ enum SwiftBar {
             lines.append("-- ⚠️ 系统更新维护：已持续 \(elapsed)，跨重启保留，不会自动到期 | color=#B45309,#FCD34D")
             lines.append("-- 维护期间全部应用均可能直连；仅解除本工具限制，不保证网络可用" + noteStyle)
             lines.append("-- 更新完成或取消后，请点击「结束维护并恢复保护」；原策略与 Surge 更新暂停偏好保留" + noteStyle)
+            if status.snapshot?.vifLockdown?.anyInstalled == true {
+                lines.append("-- ⚠️ 检测到 Surge VIF 锁定路由：macOS 更新前请先关闭或解除 VIF 锁定，避免中途阻断系统更新 | color=#B45309,#FCD34D size=12")
+            }
         }
         if attachmentFailure {
             lines.append("-- 系统升级后配置可能被重置；请查看完整诊断。当前未确认保护生效" + noteStyle)
@@ -40,10 +43,28 @@ enum SwiftBar {
         if let snapshot = status.snapshot, snapshot.enforcement != "os_update_maintenance" {
             let current = status.firewallVerified
             let modeText = snapshot.configurationMode == "routes" ? "增强模式 + 分流检查" : "增强模式"
-            let enforcementText = snapshot.enforcement == "persistent_tcp_egress" ? "TCP 常驻规则（Surge 专用组）" : "响应式门禁"
+            let enforcementText: String
+            switch snapshot.enforcement {
+            case "persistent_tcp_udp_egress": enforcementText = "TCP + UDP 常驻规则（Surge 专用组）"
+            case "persistent_tcp_egress": enforcementText = "TCP 常驻规则（Surge 专用组）"
+            default: enforcementText = "响应式门禁"
+            }
             lines.append("-- 模式：\(modeText) · \(enforcementText)" + infoStyle)
             if snapshot.enforcement == "persistent_tcp_egress" {
                 lines.append("-- 保护范围：常驻限制覆盖 TCP；UDP 不在本模式的保护承诺内" + noteStyle)
+            } else if snapshot.enforcement == "persistent_tcp_udp_egress" {
+                lines.append("-- 保护范围：常驻限制覆盖 TCP 与 UDP（保留 DHCP/NDP 链路例外）；非 TCP/UDP 协议与开机早期不在覆盖范围内" + noteStyle)
+            }
+            if let lockdown = snapshot.vifLockdown {
+                let historyPrefix = current ? "" : "历史记录，"
+                switch lockdown.state {
+                case .active:
+                    lines.append("-- 双重保险：\(historyPrefix)PF 门禁 + Surge VIF 锁定已生效（4/4 内核路由）" + infoStyle)
+                case .partial:
+                    lines.append("-- ⚠️ 双重保险：\(historyPrefix)Surge VIF 锁定内核路由不完整（partial） | color=#B45309,#FCD34D size=12")
+                case .absent:
+                    lines.append("-- 防护层级：\(historyPrefix)仅 PF 门禁（未检测到 Surge VIF 锁定路由）" + noteStyle)
+                }
             }
             if snapshot.lanTcpEnabled == true {
                 let bindings = snapshot.lanTcpBindings ?? []
@@ -205,7 +226,7 @@ enum SwiftBar {
                     } else {
                         lines.append("-- 暂停请求尚未确认，暂勿开始升级：\(clean(report.status.message ?? "等待在途操作结束"))" + noteStyle)
                     }
-                } else if ["waiting_network", "waiting_identity", "recovery_failed", "error", "launch_pending", "launch_recovery_required"].contains(report.status.state),
+                } else if ["waiting_network", "waiting_identity", "waiting_vif_lockdown_quit", "recovery_failed", "error", "launch_pending", "launch_recovery_required"].contains(report.status.state),
                           let message = report.status.message {
                     lines.append("-- 原因：\(clean(message)) | color=#92400E,#FCD34D size=12")
                 }

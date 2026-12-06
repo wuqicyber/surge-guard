@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "mode": "routes",
+  "route_checks": [
+    {
+      "url": "https://example.com",
+      "required_group": "Residential"
+    }
+  ],
+  "persistent_tcp": true,
+  "persistent_udp": true,
+  "allow_lan_tcp": true
+}

@@ -247,9 +247,20 @@ enum Admin {
         try RootFiles.preparePublicState()
         let marker = try JSONSerialization.data(withJSONObject: ["boot_id": SystemClock.bootID])
         try RootFiles.write(String(decoding: marker, as: UTF8.self), to: Paths.unlockMarker, mode: 0o644)
-        EventLog.write("manual_unlock", level: "warning", message: "Service stopped and gate removed; start/reboot re-arms protection")
+        let vifLockdown = try? Probe.vifLockdownStatus()
+        let lockdownState = vifLockdown?.state.rawValue ?? "unknown"
+        let lockdownRoutesPresent = vifLockdown?.anyInstalled ?? false
+        EventLog.write("manual_unlock", level: "warning",
+                       message: "Service stopped and gate removed; start/reboot re-arms protection",
+                       details: ["vif_lockdown_state": lockdownState,
+                                 "vif_lockdown_routes_present": lockdownRoutesPresent])
         print("Surge Guard unloaded and its block removed. Other firewall rules are untouched.")
         print("This is temporary: start or reboot arms protection again. Use uninstall to remove it permanently.")
+        if lockdownRoutesPresent {
+            print("WARNING: Surge VIF Lockdown kernel reject routes (\(lockdownState)) remain in the routing table and will keep blocking traffic until Surge Enhanced Mode recovers, you choose Release / 解除 in Surge's menu bar, or you restart this Mac.")
+        } else if vifLockdown == nil {
+            print("NOTE: Unable to inspect Surge VIF Lockdown kernel routes; if traffic remains blocked, check Surge's menu bar for Release / 解除.")
+        }
     }
 
     static func restart() throws {

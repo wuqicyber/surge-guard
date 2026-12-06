@@ -100,6 +100,10 @@ public enum LogReader {
                       "surge_job_process_observed": "已观察到 launchd 启动的 Surge／启动器进程",
                       "surge_job_process_exited": "launchd 启动的 Surge／启动器进程已退出",
                       "surge_quit_requested": "Gate 请求 Surge 正常退出", "surge_quit_result": "Surge 退出请求返回",
+                      "surge_quit_deferred_for_vif_lockdown": "检测到 VIF 锁定，由 macOS 电源事件退出 Surge",
+                      "surge_quit_vif_lockdown_prompt": "等待确认 Surge VIF 锁定退出提示",
+                      "vif_lockdown_changed": "Surge VIF 锁定内核路由状态变化",
+                      "vif_lockdown_probe_failed": "Surge VIF 锁定路由检测失败",
                       "surge_exit_observation_scope": "Surge 退出状态的记录范围",
                       "gate_state": "应用门禁状态变化", "gate_ready": "应用门禁已就绪",
                       "gate_restore_progress": "正在恢复应用", "gate_waiting": "等待系统门禁放行",
@@ -209,6 +213,17 @@ public enum LogReader {
                 default: lines.append("  结果：未知，不能确认进程退出")
                 }
             } else { lines.append("  操作：即将发送正常退出请求，不使用强制终止") }
+        } else if event == "surge_quit_deferred_for_vif_lockdown" {
+            lines.append("  状态：其余应用已退出；当前检测到 Surge VIF 锁定（\(text(details["vif_lockdown_state"]))），跳过普通退出请求，交由 macOS 电源事件关闭 Surge")
+            lines.append("  原因：普通退出会触发 Surge VIF 锁定确认弹窗并阻塞关机／重启")
+        } else if event == "surge_quit_vif_lockdown_prompt" {
+            lines.append("  状态：已发送正常退出请求（PID \(text(details["surge_pid"]))），但 Surge 仍在运行（VIF 锁定：\(text(details["vif_lockdown_state"]))）")
+            lines.append("  处理：请在 Surge 弹窗中选择「保持锁定并退出」或手动退出 Surge，Gate 随后会用专用组重新拉起")
+        } else if event == "vif_lockdown_changed" {
+            lines.append("  状态：\(text(details["state"]))（IPv4 0/1=\(text(details["ipv4_lower"]))，128/1=\(text(details["ipv4_upper"]))，IPv6 ::/1=\(text(details["ipv6_lower"]))，8000::/1=\(text(details["ipv6_upper"]))）")
+        } else if event == "vif_lockdown_probe_failed" {
+            lines.append("  原因：\(text(message))")
+            lines.append("  影响：仅影响双重保险状态观测，不改变 PF 防火墙放行或阻断策略")
         } else if event == "surge_child_started" {
             lines.append("  进程：PID \(text(details["child_pid"]))；已挂接退出回调，尚未验证 Surge 启动身份或联网条件")
         } else if event == "surge_exit_observation_scope" {
@@ -266,7 +281,7 @@ public enum LogReader {
                 lines.append("    关联窗口包含后台任务排队与回调时间，可能比采样命令覆盖的时间更长")
             }
             for flow in details["flows"] as? [[String: Any]] ?? [] {
-                let kinds = ["system_extension": "系统扩展", "application_or_service": "应用/服务", "unresolved": "身份待确认"]
+                let kinds = ["system_extension": "系统扩展", "application_or_service": "应用/服务", "kernel": "内核", "unresolved": "身份待确认"]
                 let scopes = ["public": "远端为公网地址", "local_or_reserved": "远端为局域网/保留地址", "unresolved": "远端未知"]
                 let scope = flow["destination_scope"] as? String ?? "unresolved"
                 let sent = flow["sent_bytes"] as? UInt64, received = flow["received_bytes"] as? UInt64

@@ -21,6 +21,7 @@ fi
 .build/release/surge-guard validate examples/enhanced.json
 .build/release/surge-guard validate examples/routes.json
 .build/release/surge-guard validate examples/persistent-tcp.json
+.build/release/surge-guard validate examples/persistent-tcp-udp.json
 .build/release/surge-guard --help
 .build/release/surge-guard install --help
 .build/release/surge-guard diagnose --help

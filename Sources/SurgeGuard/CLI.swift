@@ -50,6 +50,7 @@ enum CLI {
         let readiness: Readiness
         var session: SessionObservation?
         var reasons: [String]
+        var vifLockdown: VIFLockdownStatus?
         var lanTcpBindings: [LANTCPBinding]?
         var usbTcpBindings: [USBTCPBinding]?
         var awdlTcpBindings: [USBTCPBinding]?
@@ -73,8 +74,10 @@ enum CLI {
 
     static func check(configuration: Configuration, helperPath: String = Paths.binary) throws -> CheckReport {
         let readiness = try Probe.readiness()
+        let vifLockdown = try? Probe.vifLockdownStatus()
         var report = CheckReport(ready: readiness.ready, mode: configuration.mode,
-                                 readiness: readiness, reasons: readiness.reasons)
+                                 readiness: readiness, reasons: readiness.reasons,
+                                 vifLockdown: vifLockdown)
         if configuration.allowsLANTCP {
             let inventory = LocalTCPInventory()
             report.lanTcpBindings = inventory.lan
@@ -215,6 +218,13 @@ enum CLI {
             print(try JSON.encode(StatusReport.read(), pretty: true))
             print("=== Fresh condition probe (no firewall changes) ===")
             print(try JSON.encode(check(args), pretty: true))
+            print("=== Surge VIF Lockdown (kernel reject routes) ===")
+            do {
+                let lockdown = try Probe.vifLockdownStatus()
+                print("State: \(lockdown.state.rawValue) (IPv4 0/1=\(lockdown.ipv4Lower), 128/1=\(lockdown.ipv4Upper), IPv6 ::/1=\(lockdown.ipv6Lower), 8000::/1=\(lockdown.ipv6Upper))")
+            } catch {
+                print("Unavailable: \(error)")
+            }
             print("=== Paths ===\nPolicy: \(Paths.configuration)\nPrivate events: \(Paths.eventsLog)")
             if geteuid() == 0 {
                 let firewall = Firewall()

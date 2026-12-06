@@ -13,9 +13,13 @@ public struct RouteCheck: Codable, Equatable {
         self.allowedFinalPolicies = allowedFinalPolicies
     }
 
+    public static let blockedFinalPolicies: Set<String> = [
+        "DIRECT", "REJECT", "REJECT-DROP", "REJECT-NO-DROP", "REJECT-TINYGIF"
+    ]
+
     public func allowsFinalPolicy(_ policy: String?) -> Bool {
         guard let policy, !policy.isEmpty,
-              !["DIRECT", "REJECT", "REJECT-DROP", "REJECT-TINYGIF"].contains(policy.uppercased()) else { return false }
+              !Self.blockedFinalPolicies.contains(policy.uppercased()) else { return false }
         return allowedFinalPolicies?.contains(policy) ?? true
     }
 }
@@ -25,27 +29,35 @@ public struct Configuration: Codable, Equatable {
     public var mode: String
     public var routeChecks: [RouteCheck]
     public var persistentTCP: Bool?
+    public var persistentUDP: Bool?
     public var allowLANTCP: Bool?
     public var usesPersistentTCP: Bool { persistentTCP == true }
+    public var usesPersistentUDP: Bool { persistentUDP == true }
     public var allowsLANTCP: Bool { allowLANTCP == true }
-    public var enforcement: String { usesPersistentTCP ? "persistent_tcp_egress" : "surge_readiness_gate" }
+    public var enforcement: String {
+        usesPersistentTCP ? (usesPersistentUDP ? "persistent_tcp_udp_egress" : "persistent_tcp_egress") : "surge_readiness_gate"
+    }
     enum CodingKeys: String, CodingKey {
         case version, mode, routeChecks
         case persistentTCP = "persistentTcp"
+        case persistentUDP = "persistentUdp"
         case allowLANTCP = "allowLanTcp"
     }
 
     public static let enhanced = Configuration(version: 1, mode: "enhanced", routeChecks: [])
 
-    public init(version: Int, mode: String, routeChecks: [RouteCheck], persistentTCP: Bool? = nil, allowLANTCP: Bool? = nil) {
+    public init(version: Int, mode: String, routeChecks: [RouteCheck], persistentTCP: Bool? = nil,
+                allowLANTCP: Bool? = nil, persistentUDP: Bool? = nil) {
         self.version = version
         self.mode = mode
         self.routeChecks = routeChecks
         self.persistentTCP = persistentTCP
+        self.persistentUDP = persistentUDP
         self.allowLANTCP = allowLANTCP
     }
 
     public func validate() throws {
+        guard !usesPersistentUDP || usesPersistentTCP else { throw GuardError("persistent_udp requires persistent_tcp") }
         guard !allowsLANTCP || usesPersistentTCP else { throw GuardError("allow_lan_tcp requires persistent_tcp") }
         guard version == 1, ["enhanced", "routes"].contains(mode), routeChecks.count <= 8 else {
             throw GuardError("Configuration requires version 1, mode enhanced/routes, and at most eight route checks")
@@ -80,9 +92,10 @@ public struct Configuration: Codable, Equatable {
     public static func decode(_ data: Data) throws -> Configuration {
         guard data.count <= 65_536,
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(object.keys).isSubset(of: ["version", "mode", "route_checks", "persistent_tcp", "allow_lan_tcp"]),
+              Set(object.keys).isSubset(of: ["version", "mode", "route_checks", "persistent_tcp", "persistent_udp", "allow_lan_tcp"]),
               Set(object.keys).isSuperset(of: ["version", "mode", "route_checks"]),
               (object["persistent_tcp"] == nil || object["persistent_tcp"] is Bool),
+              (object["persistent_udp"] == nil || object["persistent_udp"] is Bool),
               (object["allow_lan_tcp"] == nil || object["allow_lan_tcp"] is Bool),
               let routes = object["route_checks"] as? [[String: Any]],
               routes.allSatisfy({ route in
@@ -188,6 +201,12 @@ public struct RouteResult: Codable, Equatable {
     public var ready: Bool
     public var reason: String
 
+    public static let recognizedProxyTypes: Set<String> = [
+        "http", "https", "http2", "socks5", "socks5-tls", "ss", "shadowsocks", "snell",
+        "vmess", "vless", "trojan", "wireguard", "hysteria2", "tuic", "tuic-v5",
+        "anytls", "trust-tunnel", "juicity", "mieru", "ssh", "tailscale", "external"
+    ]
+
     public static func evaluate(_ data: Data, check: RouteCheck) throws -> RouteResult {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let group = object["rule-policy"] as? String,
@@ -197,8 +216,7 @@ public struct RouteResult: Codable, Equatable {
               !group.isEmpty, !final.isEmpty, !type.isEmpty else {
             throw GuardError("Surge returned an incomplete rule explanation")
         }
-        let proxy = ["http", "https", "socks5", "socks5-tls", "ss", "shadowsocks", "snell", "vmess", "trojan",
-                     "wireguard", "hysteria2", "tuic", "tuic-v5", "ssh", "tailscale"].contains(type.lowercased())
+        let proxy = Self.recognizedProxyTypes.contains(type.lowercased())
         var selected = group
         var visited = Set<String>()
         var resolved = !steps.isEmpty && steps.count <= 128

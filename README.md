@@ -156,8 +156,15 @@ generation matching and cached-result age when available. These are diagnostic
 timings, not packet-block latency measurements.
 
 The selected group chain must be contiguous, acyclic and end at a recognized
-proxy type. Missing selections, unresolved group types and unknown final types
-fail closed, including when no final-node allowlist is supplied.
+proxy type (including Surge 6.13.0 types such as `http2`, `vless`, `anytls`,
+`trust-tunnel`, `juicity`, `mieru` and `external`). Missing selections,
+unresolved group types, `REJECT-NO-DROP` and unknown final types fail closed,
+including when no final-node allowlist is supplied.
+
+IPv4 route readiness verifies longest-prefix-match ownership across all four
+public IPv4 quadrants (`32.0.0.1`, `64.0.0.1`, `128.0.0.1`, `192.0.2.1`) via
+native `PF_ROUTE` lookups rather than `0.0.0.0/0` alone, so `/1` or `/2`
+hijacks or active kernel reject routes fail closed.
 
 At most eight URL checks are accepted. Unknown config fields, credentialed URLs
 and URLs containing raw control characters are rejected. Keep secrets out of URLs, query strings and policy names:
@@ -175,13 +182,42 @@ The ready-state anchor retains TCP rules: allow ordinary IPv4 TCP on the verifie
 Surge VIF from its expected address; allow TCP sockets with Surge's dedicated
 effective group; reject all other non-loopback TCP, including IPv6. Both VIF and
 dedicated-group allow rules bind connection state to the interface.
-UDP is outside this opt-in's enforcement scope; it is not an all-protocol kill
-switch. IPv6 application TCP has no VIF exception; Surge-owned IPv6 egress can
+UDP is outside default `persistent_tcp` enforcement scope; adding optional
+`"persistent_udp": true` (requires `"persistent_tcp": true`; see
+`examples/persistent-tcp-udp.json`, reporting `enforcement: "persistent_tcp_udp_egress"`)
+extends the same VIF (`198.18.0.1`) and dedicated-group (`_surge_guard`) rules to
+UDP while preserving narrow `SG_LINK` DHCP/NDP link exceptions and blocking all
+other non-loopback UDP. Live PF enforcement of `persistent_udp` requires
+authorized live testing and is not established by syntax/unit checks alone.
+IPv6 application TCP has no VIF exception; Surge-owned IPv6 egress can
 match the group. The local TCP opt-in below also covers Apple USB device links. There are no Tailscale,
 other-VPN or ordinary-user identity exceptions. LAN TCP is blocked by default;
 the explicit exception below is available. Failed readiness loads blocking rules
 and clears this Mac's old states, retaining only configured LAN TCP exceptions.
 Policy/interface changes also pass through that blocked transition.
+
+## Surge 6.13.0 VIF Lockdown coexistence (dual defense)
+
+Surge 6.13.0's `VIF Lockdown` installs four kernel `lo0`/`RTF_REJECT` `/1`
+routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) while Enhanced Mode
+overlays more specific `/2` / `/3` routes on Surge's VIF. Surge Guard probes
+those four `/1` routes natively and reports `vif_lockdown` (`active`, `partial`,
+`absent`) in `status --json`, `check --json`, `doctor` and SwiftBar without
+altering PF fail-closed decisions.
+
+- **Ordered shutdown / restart**: when VIF Lockdown routes are installed,
+  `SurgeGate` still saves the session and cleanly quits ordinary applications,
+  then defers Surge termination to macOS's power AppleEvent instead of sending
+  an ordinary quit request that would block on Surge's modal VIF Lockdown dialog.
+- **Identity repair**: when a wrong-group Surge instance runs under VIF
+  Lockdown, `SurgeGate` requests a single normal quit and enters
+  `waiting_vif_lockdown_quit` so the user can confirm Surge's prompt without
+  repeated terminate spam or a 30-second error loop.
+- **Emergency unlock & macOS maintenance**: `unlock`, `surge-guard-action.sh unlock`
+  and `os-update-begin` warn when VIF Lockdown kernel reject routes remain active;
+  clearing Guard's PF anchor does not remove Surge's kernel routes. Independent
+  `surge-guard-action.sh unlock` also publishes `unlocked.json` and removes stale
+  `status.json` atomically under the recovery locks.
 
 If the requirement is only traversal through Surge, including Surge's own DIRECT
 decisions, use `examples/persistent-tcp.json` (`enhanced` plus `persistent_tcp`).
@@ -994,7 +1030,9 @@ this anchor under the management/runtime locks and verifies it is empty. It
 rechecks service absence while holding both locks through clearing and verification,
 refusing a concurrent Start. Lock files are never unlinked or replaced. It
 records the result in the macOS system log without invoking the Guard executable.
-Its independent path does not publish the CLI's unlocked marker; stopped/unknown
+Under the held recovery locks, it also atomically writes `unlocked.json` and removes
+stale `status.json` when the root-owned public state directory is valid, and warns
+if Surge VIF Lockdown `lo0`/`REJECT` routes remain installed. Stopped/unknown
 cached menu state is not live PF verification. `bootout` returning alone does not establish
 process exit. Query failures abort recovery. Never globally disable PF or flush
 another service's rules to recover this utility.
