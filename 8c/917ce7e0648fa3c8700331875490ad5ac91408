@@ -1,0 +1,19 @@
+docs/verification.md
+  s_8ba173d8f0e7cc::t_ed296b88a8553d 2933-2943
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "8c917ce7e0648fa3c8700331875490ad5ac91408",
+  "prompts": {},
+  "sessions": {
+    "s_8ba173d8f0e7cc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a220d9-a4f6-7460-905d-0e94dfc1baf6",
+        "model": "unknown"
+      },
+      "human_author": "wuqicyber <62527188+wuqicyber@users.noreply.github.com>"
+    }
+  }
+}
