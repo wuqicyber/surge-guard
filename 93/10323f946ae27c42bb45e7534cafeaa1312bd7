@@ -1,0 +1,58 @@
+README.md
+  h_debc74f7d1c6f4 159-167,185-192,199-221,1033-1035
+Sources/SurgeGate/GateService.swift
+  h_debc74f7d1c6f4 106,162-164,167,175-178,195-233,235-236,372-394,422,479,522,526,537,540,545-546,549,554,558,568,585-586,589-590,594-597
+Sources/SurgeGuard/Admin.swift
+  h_debc74f7d1c6f4 250-256,259-263
+Sources/SurgeGuard/CLI.swift
+  h_debc74f7d1c6f4 53,77,79-80,221-227
+Sources/SurgeGuard/SwiftBar.swift
+  h_debc74f7d1c6f4 36-38,46-51,55-67,229
+Sources/SurgeGuard/SystemUpdateAdmin.swift
+  h_debc74f7d1c6f4 61-66,68-72
+Sources/SurgeGuard/main.swift
+  h_debc74f7d1c6f4 55-57,273-296,309,313-314,316,374,502,510,518-519,521
+Sources/SurgeGuardCore/Configuration.swift
+  h_debc74f7d1c6f4 16-19,22,32,35,37-39,43,49-50,55,60,95,98,204-209,219
+Sources/SurgeGuardCore/Diagnostics.swift
+  h_debc74f7d1c6f4 47,53-54,76
+Sources/SurgeGuardCore/EgressObservation.swift
+  h_debc74f7d1c6f4 101-104,134-139,142
+Sources/SurgeGuardCore/Firewall.swift
+  h_debc74f7d1c6f4 455-458,464-465,478-485
+Sources/SurgeGuardCore/GateConfiguration.swift
+  h_debc74f7d1c6f4 178
+Sources/SurgeGuardCore/GateUpdate.swift
+  h_debc74f7d1c6f4 41-53
+Sources/SurgeGuardCore/LogReader.swift
+  h_debc74f7d1c6f4 103-106,216-226,284
+Sources/SurgeGuardCore/Policy.swift
+  h_debc74f7d1c6f4 52,66-69,81-82,88-89,91-99,101,103,105
+Sources/SurgeGuardCore/RoutingTable.swift
+  h_debc74f7d1c6f4 1-292
+Sources/SurgeGuardCore/System.swift
+  h_debc74f7d1c6f4 411,413-420,445,448,455,480,483
+Tests/SurgeGuardTests/VIFLockdownTests.swift
+  h_debc74f7d1c6f4 1-404
+Tests/SurgeGuardTests/main.swift
+  h_debc74f7d1c6f4 137,870
+docs/contracts.md
+  h_debc74f7d1c6f4 9,11,37,44
+examples/persistent-tcp-udp.json
+  h_debc74f7d1c6f4 1-13
+integrations/swiftbar/surge-guard-action.sh
+  h_debc74f7d1c6f4 5-6,16,18-21,45-72,219,222-247
+scripts/check.sh
+  h_debc74f7d1c6f4 24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "9310323f946ae27c42bb45e7534cafeaa1312bd7",
+  "prompts": {},
+  "humans": {
+    "h_debc74f7d1c6f4": {
+      "author": "wuqicyber <62527188+wuqicyber@users.noreply.github.com>"
+    }
+  }
+}
