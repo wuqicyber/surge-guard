@@ -59,9 +59,9 @@ enum SwiftBar {
                 let historyPrefix = current ? "" : "历史记录，"
                 switch lockdown.state {
                 case .active:
-                    lines.append("-- 双重保险：\(historyPrefix)PF 门禁 + Surge VIF 锁定已生效（4/4 内核路由）" + infoStyle)
+                    lines.append("-- 双重保险：\(historyPrefix)PF 门禁 + Surge VIF 锁定已生效（\(lockdown.menuSummary)）" + infoStyle)
                 case .partial:
-                    lines.append("-- ⚠️ 双重保险：\(historyPrefix)Surge VIF 锁定内核路由不完整（partial） | color=#B45309,#FCD34D size=12")
+                    lines.append("-- ⚠️ 双重保险：\(historyPrefix)Surge VIF 锁定内核路由不完整（\(lockdown.menuSummary)） | color=#B45309,#FCD34D size=12")
                 case .absent:
                     lines.append("-- 防护层级：\(historyPrefix)仅 PF 门禁（未检测到 Surge VIF 锁定路由）" + noteStyle)
                 }

@@ -54,6 +54,13 @@ public enum GateVIFLockdownPolicy {
     }
 }
 
+public enum GateSurgeStartupCollision {
+    public static func hasCompetingSurge(appPIDs: [Int32], signedCandidates: [SurgeProcess], ignoringChild: SurgeProcess? = nil) -> Bool {
+        if appPIDs.contains(where: { $0 > 1 && $0 != ignoringChild?.pid }) { return true }
+        return signedCandidates.contains(where: { $0 != ignoringChild })
+    }
+}
+
 public struct GateRetry {
     public private(set) var nextAttempt: Double = 0
     public private(set) var failure: String?

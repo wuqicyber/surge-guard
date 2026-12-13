@@ -415,7 +415,6 @@ public enum Probe {
         return result.interface
     }
 
-    /// Queries the kernel routing table for Surge VIF Lockdown's four /1 reject routes.
     public static func vifLockdownStatus() throws -> VIFLockdownStatus {
         try RoutingTable.vifLockdownStatus()
     }

@@ -18,6 +18,20 @@ public struct RouteLookupResult: Equatable {
     }
 }
 
+public struct IPv4GuardRouteSpec: Equatable {
+    public let destination: String
+    public let netmask: String
+    public let prefixLength: Int
+
+    public var cidr: String { "\(destination)/\(prefixLength)" }
+
+    public init(destination: String, netmask: String, prefixLength: Int) {
+        self.destination = destination
+        self.netmask = netmask
+        self.prefixLength = prefixLength
+    }
+}
+
 public struct VIFLockdownStatus: Codable, Equatable {
     public enum State: String, Codable, Equatable {
         case absent, partial, active
@@ -28,23 +42,75 @@ public struct VIFLockdownStatus: Codable, Equatable {
     public let ipv4Upper: Bool
     public let ipv6Lower: Bool
     public let ipv6Upper: Bool
+    public let ipv4Matched: Int?
+    public let ipv4Expected: Int?
+    public let ipv6Matched: Int?
+    public let ipv6Expected: Int?
 
     public var anyInstalled: Bool { state != .absent }
     public var fullyActive: Bool { state == .active }
+    public var ipv4Count: Int { ipv4Matched ?? ((ipv4Lower ? 1 : 0) + (ipv4Upper ? 1 : 0)) }
+    public var ipv4Total: Int { ipv4Expected ?? 2 }
+    public var ipv6Count: Int { ipv6Matched ?? ((ipv6Lower ? 1 : 0) + (ipv6Upper ? 1 : 0)) }
+    public var ipv6Total: Int { ipv6Expected ?? 2 }
+    public var ipv6Active: Bool { ipv6Lower && ipv6Upper }
 
-    public init(ipv4Lower: Bool, ipv4Upper: Bool, ipv6Lower: Bool, ipv6Upper: Bool) {
-        self.ipv4Lower = ipv4Lower
+    public var menuSummary: String {
+        if state == .active {
+            return ipv6Active
+                ? "IPv4 \(ipv4Count)/\(ipv4Total) + IPv6 \(ipv6Count)/\(ipv6Total)"
+                : "IPv4 \(ipv4Count)/\(ipv4Total)，未启用 IPv6 锁定"
+        }
+        return "IPv4 \(ipv4Count)/\(ipv4Total)，IPv6 \(ipv6Count)/\(ipv6Total)"
+    }
+
+    public var diagnosticSummary: String {
+        "IPv4 \(ipv4Count)/\(ipv4Total) (lower=\(ipv4Lower), upper=\(ipv4Upper)), IPv6 \(ipv6Count)/\(ipv6Total) (::/1=\(ipv6Lower), 8000::/1=\(ipv6Upper))"
+    }
+
+    public init(ipv4SplitLowerMatched: Int, ipv4LegacyLower: Bool, ipv4Upper: Bool, ipv6Lower: Bool, ipv6Upper: Bool) {
+        let splitTotal = RoutingTable.ipv4SplitLowerGuardSpecs.count
+        let splitCount = min(max(ipv4SplitLowerMatched, 0), splitTotal)
+        let ipv4LowerComplete = splitCount == splitTotal || ipv4LegacyLower
+        let ipv4LowerAny = splitCount > 0 || ipv4LegacyLower
+        let useLegacyIPv4 = ipv4LegacyLower && splitCount < splitTotal
+        self.ipv4Lower = ipv4LowerComplete
         self.ipv4Upper = ipv4Upper
         self.ipv6Lower = ipv6Lower
         self.ipv6Upper = ipv6Upper
-        let activeCount = [ipv4Lower, ipv4Upper, ipv6Lower, ipv6Upper].filter { $0 }.count
-        self.state = activeCount == 4 ? .active : activeCount == 0 ? .absent : .partial
+        self.ipv4Matched = (useLegacyIPv4 ? 1 : splitCount) + (ipv4Upper ? 1 : 0)
+        self.ipv4Expected = useLegacyIPv4 ? 2 : splitTotal + 1
+        self.ipv6Matched = (ipv6Lower ? 1 : 0) + (ipv6Upper ? 1 : 0)
+        self.ipv6Expected = RoutingTable.ipv6GuardDestinations.count
+        let ipv4Complete = ipv4LowerComplete && ipv4Upper
+        let ipv4Any = ipv4LowerAny || ipv4Upper
+        let ipv6Complete = ipv6Lower && ipv6Upper
+        let ipv6Any = ipv6Lower || ipv6Upper
+        self.state = !ipv4Any && !ipv6Any ? .absent : (ipv4Complete && (ipv6Complete || !ipv6Any) ? .active : .partial)
+    }
+
+    public init(ipv4Lower: Bool, ipv4Upper: Bool, ipv6Lower: Bool, ipv6Upper: Bool) {
+        self.init(ipv4SplitLowerMatched: 0, ipv4LegacyLower: ipv4Lower, ipv4Upper: ipv4Upper,
+                  ipv6Lower: ipv6Lower, ipv6Upper: ipv6Upper)
     }
 }
 
 public enum RoutingTable {
     // One host per IPv4 quadrant detects /1 or /2 hijacks that leave 0.0.0.0/0 pointing at Surge.
     public static let publicIPv4Probes = ["32.0.0.1", "64.0.0.1", "128.0.0.1", "192.0.2.1"]
+    // Surge 6.13.0 splits 0.0.0.0/1 into 1.0.0.0/8..64.0.0.0/2 so 0.0.0.0/8 stays uncovered by reject routes.
+    public static let ipv4SplitLowerGuardSpecs = [
+        IPv4GuardRouteSpec(destination: "1.0.0.0", netmask: "255.0.0.0", prefixLength: 8),
+        IPv4GuardRouteSpec(destination: "2.0.0.0", netmask: "254.0.0.0", prefixLength: 7),
+        IPv4GuardRouteSpec(destination: "4.0.0.0", netmask: "252.0.0.0", prefixLength: 6),
+        IPv4GuardRouteSpec(destination: "8.0.0.0", netmask: "248.0.0.0", prefixLength: 5),
+        IPv4GuardRouteSpec(destination: "16.0.0.0", netmask: "240.0.0.0", prefixLength: 4),
+        IPv4GuardRouteSpec(destination: "32.0.0.0", netmask: "224.0.0.0", prefixLength: 3),
+        IPv4GuardRouteSpec(destination: "64.0.0.0", netmask: "192.0.0.0", prefixLength: 2)
+    ]
+    public static let ipv4LegacyLowerGuardSpec = IPv4GuardRouteSpec(destination: "0.0.0.0", netmask: "128.0.0.0", prefixLength: 1)
+    public static let ipv4UpperGuardSpec = IPv4GuardRouteSpec(destination: "128.0.0.0", netmask: "128.0.0.0", prefixLength: 1)
+    public static let ipv6GuardDestinations = ["::", "8000::"]
 
     private static let sequenceLock = NSLock()
     private static var nextSequence: Int32 = 1
@@ -259,21 +325,29 @@ public enum RoutingTable {
         return nil
     }
 
-    public static func isGuardRoute(_ result: RouteLookupResult?) -> Bool {
+    public static func isGuardRoute(_ result: RouteLookupResult?, expectedPrefixLength: Int = 1) -> Bool {
         guard let result else { return false }
-        return result.isUp && result.isReject && result.interface == "lo0" && result.maskPrefixLength == 1
+        return result.isUp && result.isReject && result.interface == "lo0" && result.maskPrefixLength == expectedPrefixLength
     }
 
     public static func vifLockdownStatus(
         ipv4Lookup: (String, String?) throws -> RouteLookupResult? = { try lookupIPv4(destination: $0, netmask: $1) },
         ipv6Lookup: (String, Int?) throws -> RouteLookupResult? = { try lookupIPv6(destination: $0, prefixLength: $1) }
     ) throws -> VIFLockdownStatus {
-        let ipv4Lower = isGuardRoute(try ipv4Lookup("0.0.0.0", "128.0.0.0"))
-        let ipv4Upper = isGuardRoute(try ipv4Lookup("128.0.0.0", "128.0.0.0"))
-        let ipv6Lower = isGuardRoute(try ipv6Lookup("::", 1))
-        let ipv6Upper = isGuardRoute(try ipv6Lookup("8000::", 1))
-        return VIFLockdownStatus(ipv4Lower: ipv4Lower, ipv4Upper: ipv4Upper,
-                                 ipv6Lower: ipv6Lower, ipv6Upper: ipv6Upper)
+        var splitLowerMatched = 0
+        for spec in ipv4SplitLowerGuardSpecs {
+            if isGuardRoute(try ipv4Lookup(spec.destination, spec.netmask), expectedPrefixLength: spec.prefixLength) {
+                splitLowerMatched += 1
+            }
+        }
+        let ipv4LegacyLower = isGuardRoute(try ipv4Lookup(ipv4LegacyLowerGuardSpec.destination, ipv4LegacyLowerGuardSpec.netmask),
+                                           expectedPrefixLength: ipv4LegacyLowerGuardSpec.prefixLength)
+        let ipv4Upper = isGuardRoute(try ipv4Lookup(ipv4UpperGuardSpec.destination, ipv4UpperGuardSpec.netmask),
+                                     expectedPrefixLength: ipv4UpperGuardSpec.prefixLength)
+        let ipv6Lower = isGuardRoute(try ipv6Lookup(ipv6GuardDestinations[0], 1), expectedPrefixLength: 1)
+        let ipv6Upper = isGuardRoute(try ipv6Lookup(ipv6GuardDestinations[1], 1), expectedPrefixLength: 1)
+        return VIFLockdownStatus(ipv4SplitLowerMatched: splitLowerMatched, ipv4LegacyLower: ipv4LegacyLower,
+                                 ipv4Upper: ipv4Upper, ipv6Lower: ipv6Lower, ipv6Upper: ipv6Upper)
     }
 
     public static func publicIPv4Owned(

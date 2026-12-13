@@ -138,6 +138,23 @@ func requestSurgeQuit(_ app: NSRunningApplication, reason: String) -> Bool {
     return accepted
 }
 
+func signedSurgeCandidates() throws -> [SurgeProcess] {
+    try Probe.surgeCandidates().filter { Probe.surgeSignatureValid($0.pid) }
+}
+
+func competingSurgePIDs(ignoringChild: SurgeProcess?) -> [Int32]? {
+    let competingApps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.nssurge.surge-mac")
+        .filter { !$0.isTerminated }.map(\.processIdentifier)
+    let competingSigned = (try? signedSurgeCandidates()) ?? []
+    guard GateSurgeStartupCollision.hasCompetingSurge(appPIDs: competingApps,
+                                                      signedCandidates: competingSigned,
+                                                      ignoringChild: ignoringChild) else {
+        return nil
+    }
+    return Array(Set(competingApps.filter { $0 > 1 && $0 != ignoringChild?.pid } +
+        competingSigned.filter { $0 != ignoringChild }.map(\.pid))).sorted()
+}
+
 func surgeIdentity() -> GateSurgeIdentity {
     var trust = SurgeProcessTrust()
     return surgeIdentity(trust: &trust)
@@ -237,6 +254,13 @@ func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust, pendingLoc
     }
     if try SystemUpdate.load() != nil || GateUpdate.load()?.paused == true { return .updatePaused }
     guard try GatePendingLaunch.load() == nil else { return .unchanged }
+    // Sparkle or a user launch can spawn a signed Surge before AppKit's NSRunningApplication lists it.
+    if GateSurgeStartupCollision.hasCompetingSurge(
+        appPIDs: NSRunningApplication.runningApplications(withBundleIdentifier: "com.nssurge.surge-mac").filter { !$0.isTerminated }.map(\.processIdentifier),
+        signedCandidates: try signedSurgeCandidates()
+    ) {
+        return .waitingForBlock
+    }
     guard try Probe.startupNetworkReady() else { return .waitingForNetwork }
     var request = GatePendingLaunch(app: "com.nssurge.surge-mac", observer: gateRunID)
     request.launchd = true
@@ -264,6 +288,12 @@ func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust, pendingLoc
             if state.disposition == .settled { try state.request.complete(); return .launched }
             if state.disposition == .failed {
                 try state.request.complete()
+                if let competingPIDs = competingSurgePIDs(ignoringChild: state.request.child) {
+                    event("surge_launch_superseded",
+                          "Dedicated Surge launch exited because another Surge instance is already running; deferring to identity repair",
+                          details: ["launch_id": state.request.id.uuidString, "competing_pids": competingPIDs])
+                    return .waitingForBlock
+                }
                 let submissionStatus = task.isRunning ? "unavailable" : String(task.terminationStatus)
                 throw GuardError("Surge startup was not verified (launchctl submission client exit status: \(submissionStatus); launchd job/Surge exit status: unavailable)")
             }
@@ -440,10 +470,18 @@ func run() throws {
             if let settled = launchState, settled.disposition == .settled || settled.disposition == .failed {
                 try settled.request.complete()
                 if settled.disposition == .failed {
-                    let message = "Earlier launcher exited without verified application startup; retrying no earlier than 30 seconds"
-                    if settled.request.app == "com.nssurge.surge-mac" { surgeRetry.failed(message, at: SystemClock.seconds) }
-                    else { nextLaunch = SystemClock.seconds + 30 }
-                    event("launch_failed_after_restart", message, app: settled.request.app)
+                    if settled.request.app == "com.nssurge.surge-mac",
+                       let competingPIDs = competingSurgePIDs(ignoringChild: settled.request.child) {
+                        event("surge_launch_superseded",
+                              "Earlier dedicated Surge launch exited because another Surge instance is already running; deferring to identity repair",
+                              app: settled.request.app,
+                              details: ["launch_id": settled.request.id.uuidString, "competing_pids": competingPIDs])
+                    } else {
+                        let message = "Earlier launcher exited without verified application startup; retrying no earlier than 30 seconds"
+                        if settled.request.app == "com.nssurge.surge-mac" { surgeRetry.failed(message, at: SystemClock.seconds) }
+                        else { nextLaunch = SystemClock.seconds + 30 }
+                        event("launch_failed_after_restart", message, app: settled.request.app)
+                    }
                 }
                 launchState = nil
             }
@@ -586,7 +624,7 @@ func run() throws {
                     waitingForIdentity ? "waiting_identity" : waitingForNetwork ? "waiting_network" :
                     status.state == "unknown" ? "unknown" : status.state == "allowed" ? (pending.isEmpty ? "ready" : "restoring") : "waiting"
                 let message = surgeRetry.failure.map { "\($0); next attempt in \(max(0, Int(ceil(surgeRetry.nextAttempt - SystemClock.seconds))))s" } ??
-                    (waitingForVIFLockdownQuit ? "Surge VIF Lockdown quit prompt pending: click Keep Lockdown and Quit (保持锁定并退出) or quit Surge manually so Gate can relaunch it under _surge_guard" :
+                    (waitingForVIFLockdownQuit ? "Surge VIF Lockdown quit prompt pending: click Keep Blocking and Quit (保持阻断并退出) or quit Surge manually so Gate can relaunch it under _surge_guard" :
                         waitingForIdentity ? "Waiting for verified blocking before correcting Surge's egress identity" :
                         waitingForNetwork ? "Waiting for macOS primary IPv4 network before starting Surge; DHCP or captive evaluation may still be in progress" :
                         status.state == "allowed" ? "\(pending.count) application(s) pending" : "\(status.state): \(status.reason)")

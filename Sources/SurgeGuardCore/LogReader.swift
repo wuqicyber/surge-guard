@@ -99,6 +99,7 @@ public enum LogReader {
                       "surge_job_submitted": "已提交一次性 Surge 启动任务",
                       "surge_job_process_observed": "已观察到 launchd 启动的 Surge／启动器进程",
                       "surge_job_process_exited": "launchd 启动的 Surge／启动器进程已退出",
+                      "surge_launch_superseded": "检测到已有 Surge 运行，转入身份修复",
                       "surge_quit_requested": "Gate 请求 Surge 正常退出", "surge_quit_result": "Surge 退出请求返回",
                       "surge_quit_deferred_for_vif_lockdown": "检测到 VIF 锁定，由 macOS 电源事件退出 Surge",
                       "surge_quit_vif_lockdown_prompt": "等待确认 Surge VIF 锁定退出提示",
@@ -218,9 +219,14 @@ public enum LogReader {
             lines.append("  原因：普通退出会触发 Surge VIF 锁定确认弹窗并阻塞关机／重启")
         } else if event == "surge_quit_vif_lockdown_prompt" {
             lines.append("  状态：已发送正常退出请求（PID \(text(details["surge_pid"]))），但 Surge 仍在运行（VIF 锁定：\(text(details["vif_lockdown_state"]))）")
-            lines.append("  处理：请在 Surge 弹窗中选择「保持锁定并退出」或手动退出 Surge，Gate 随后会用专用组重新拉起")
+            lines.append("  处理：请在 Surge 弹窗中选择「保持阻断并退出」或手动退出 Surge，Gate 随后会用专用组重新拉起")
         } else if event == "vif_lockdown_changed" {
-            lines.append("  状态：\(text(details["state"]))（IPv4 0/1=\(text(details["ipv4_lower"]))，128/1=\(text(details["ipv4_upper"]))，IPv6 ::/1=\(text(details["ipv6_lower"]))，8000::/1=\(text(details["ipv6_upper"]))）")
+            if let ipv4Matched = details["ipv4_matched"], let ipv4Expected = details["ipv4_expected"],
+               let ipv6Matched = details["ipv6_matched"], let ipv6Expected = details["ipv6_expected"] {
+                lines.append("  状态：\(text(details["state"]))（IPv4 \(text(ipv4Matched))/\(text(ipv4Expected))，IPv6 \(text(ipv6Matched))/\(text(ipv6Expected))）")
+            } else {
+                lines.append("  状态：\(text(details["state"]))（IPv4 0/1=\(text(details["ipv4_lower"]))，128/1=\(text(details["ipv4_upper"]))，IPv6 ::/1=\(text(details["ipv6_lower"]))，8000::/1=\(text(details["ipv6_upper"]))）")
+            }
         } else if event == "vif_lockdown_probe_failed" {
             lines.append("  原因：\(text(message))")
             lines.append("  影响：仅影响双重保险状态观测，不改变 PF 防火墙放行或阻断策略")

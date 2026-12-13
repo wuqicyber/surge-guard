@@ -198,12 +198,15 @@ Policy/interface changes also pass through that blocked transition.
 
 ## Surge 6.13.0 VIF Lockdown coexistence (dual defense)
 
-Surge 6.13.0's `VIF Lockdown` installs four kernel `lo0`/`RTF_REJECT` `/1`
-routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) while Enhanced Mode
-overlays more specific `/2` / `/3` routes on Surge's VIF. Surge Guard probes
-those four `/1` routes natively and reports `vif_lockdown` (`active`, `partial`,
-`absent`) in `status --json`, `check --json`, `doctor` and SwiftBar without
-altering PF fail-closed decisions.
+Surge 6.13.0's `VIF Lockdown` installs kernel `lo0`/`RTF_REJECT` routes covering
+IPv4 (`1.0.0.0/8`, `2.0.0.0/7`, `4.0.0.0/6`, `8.0.0.0/5`, `16.0.0.0/4`,
+`32.0.0.0/3`, `64.0.0.0/2`, or legacy `0.0.0.0/1`, plus `128.0.0.0/1`) and,
+when IPv6 VIF is enabled, IPv6 (`::/1`, `8000::/1`), while Enhanced Mode
+overlays more specific routes on Surge's VIF. Surge Guard probes those exact
+routes natively and reports `vif_lockdown` (`active` when IPv4 is complete and
+IPv6 is either complete or unconfigured, `partial` when IPv4 or IPv6 guard
+routes are incomplete, `absent` when none are present) in `status --json`,
+`check --json`, `doctor` and SwiftBar without altering PF fail-closed decisions.
 
 - **Ordered shutdown / restart**: when VIF Lockdown routes are installed,
   `SurgeGate` still saves the session and cleanly quits ordinary applications,
@@ -662,7 +665,11 @@ other access (normally mode `0600`).
 
 The user CLI exposes `update-pause` and `update-resume`. Actual recovery failures
 retry no earlier than 30 seconds; waiting for verified blocking does not consume
-that cooldown. Each repair sends one normal quit request and never force-kills.
+that cooldown. If another signed or AppKit-visible Surge instance is already
+starting or running concurrently (for example, a Sparkle relaunch), Gate defers
+to normal identity repair (`surge_launch_superseded`) instead of submitting a
+colliding launchd job or entering the 30-second error backoff; genuine launch
+failures retain the 30-second cooldown. Each repair sends one normal quit request and never force-kills.
 `surge-gate COMMAND --help` (or `-h`) only displays help. Unknown, duplicate or
 extra options are rejected before management locks or service actions.
 The LaunchAgent uses `ProcessType=Interactive`; Foundation's child process group

@@ -221,7 +221,7 @@ enum CLI {
             print("=== Surge VIF Lockdown (kernel reject routes) ===")
             do {
                 let lockdown = try Probe.vifLockdownStatus()
-                print("State: \(lockdown.state.rawValue) (IPv4 0/1=\(lockdown.ipv4Lower), 128/1=\(lockdown.ipv4Upper), IPv6 ::/1=\(lockdown.ipv6Lower), 8000::/1=\(lockdown.ipv6Upper))")
+                print("State: \(lockdown.state.rawValue) (\(lockdown.diagnosticSummary))")
             } catch {
                 print("Unavailable: \(error)")
             }

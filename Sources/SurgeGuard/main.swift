@@ -279,7 +279,9 @@ final class Daemon {
                                message: "Surge VIF Lockdown kernel routes are \(status.state.rawValue)",
                                details: ["run_id": runID, "state": status.state.rawValue,
                                          "ipv4_lower": status.ipv4Lower, "ipv4_upper": status.ipv4Upper,
-                                         "ipv6_lower": status.ipv6Lower, "ipv6_upper": status.ipv6Upper])
+                                         "ipv6_lower": status.ipv6Lower, "ipv6_upper": status.ipv6Upper,
+                                         "ipv4_matched": status.ipv4Count, "ipv4_expected": status.ipv4Total,
+                                         "ipv6_matched": status.ipv6Count, "ipv6_expected": status.ipv6Total])
                 lastVIFLockdown = status
             }
             return status

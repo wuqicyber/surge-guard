@@ -221,20 +221,22 @@ if [ "$action" = unlock ]; then
     printf '%s\n' 'Verified: guard service stopped and its anchor empty. Protection is OFF. Use End maintenance if a system-update request exists; otherwise use Start guard to re-arm.'
     if [ -x "$route_bin" ]; then
         vif_lockdown_warn=0
-        for spec in "v4:0.0.0.0/1" "v4:128.0.0.0/1" "v6:::/1" "v6:8000::/1"; do
-            family=${spec%%:*}
-            target=${spec#*:}
+        for spec in \
+            "v4|1.0.0.0/8|255.0.0.0" "v4|2.0.0.0/7|254.0.0.0" "v4|4.0.0.0/6|252.0.0.0" \
+            "v4|8.0.0.0/5|248.0.0.0" "v4|16.0.0.0/4|240.0.0.0" "v4|32.0.0.0/3|224.0.0.0" \
+            "v4|64.0.0.0/2|192.0.0.0" "v4|0.0.0.0/1|128.0.0.0" "v4|128.0.0.0/1|128.0.0.0" \
+            "v6|::/1|8000::" "v6|8000::/1|8000::"; do
+            IFS='|' read -r family target mask <<< "$spec"
             if [ "$family" = v4 ]; then
                 route_out=$("$route_bin" -n get -net "$target" 2>/dev/null || true)
-                expected_mask='mask: 128.0.0.0'
             else
                 route_out=$("$route_bin" -n get -inet6 -net "$target" 2>/dev/null || true)
-                expected_mask='mask: 8000::'
             fi
-            case "$route_out" in
-                *'interface: lo0'*)
-                    case "$route_out" in
-                        *"$expected_mask"*)
+            expected_mask="mask: $mask"
+            case "${route_out}"$'\n' in
+                *'interface: lo0'$'\n'*)
+                    case "${route_out}"$'\n' in
+                        *"$expected_mask"$'\n'*)
                             case "$route_out" in
                                 *REJECT*) vif_lockdown_warn=1; break ;;
                             esac ;;
