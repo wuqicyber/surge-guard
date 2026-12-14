@@ -74,7 +74,7 @@ public struct EgressObservation: Codable {
                 throw GuardError("Domain queries require the console user and a verified running Surge")
             }
             enrichDomains { source in
-                Data(try Command.checked(Probe.surgeCLI, ["--raw", "dump", source == "dns" ? "dns" : "virtual-ip-db"], timeout: 2).utf8)
+                Data(try Probe.surgeCLIQuery(["--raw", "dump", source == "dns" ? "dns" : "virtual-ip-db"], timeout: 2).utf8)
             }
         } catch {
             for index in flows.indices { flows[index].candidateDomains = nil }

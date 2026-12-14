@@ -1722,6 +1722,39 @@ do {
     }
     print("PASS: attachment preparation failures block before reporting errors and preserve failed-block uncertainty")
 
+    let stalledProc = StalledProcess(pid: 42424, executable: "/sbin/pfctl", invocation: "/sbin/pfctl -sr")
+    var reapCallbacks = 0
+    stalledProc.onReap { reapCallbacks += 1 }
+    try check(!stalledProc.isReaped && reapCallbacks == 0, "StalledProcess reported reaped before waitpid completion")
+    stalledProc.markReaped()
+    stalledProc.markReaped()
+    var lateReapCallbacks = 0
+    stalledProc.onReap { lateReapCallbacks += 1 }
+    try check(stalledProc.isReaped && reapCallbacks == 1 && lateReapCallbacks == 1,
+              "StalledProcess reap callback failed or fired multiple times")
+
+    let stallError = CommandStallError(invocation: "/sbin/pfctl -sr", timeout: 2,
+                                       process: StalledProcess(pid: 42425, executable: "/sbin/pfctl", invocation: "/sbin/pfctl -sr"))
+    var stallBlockCalled = false
+    do {
+        try Firewall.preparingAttachment({ throw stallError }, blockOnFailure: { stallBlockCalled = true })
+        throw GuardError("Kernel stall error was swallowed during attachment preparation")
+    } catch let caught as CommandStallError {
+        try check(!stallBlockCalled && caught.process.pid == 42425 && String(describing: caught).contains("timed out after 2.0s"),
+                  "Kernel PF stall triggered a second pfctl block call or lost stall identity")
+    }
+    do {
+        try Firewall.preparingAttachment({ throw GuardError("missing attachment") }, blockOnFailure: { throw stallError })
+        throw GuardError("Block-on-failure kernel stall error was swallowed")
+    } catch let caught as CommandStallError {
+        try check(caught.process.pid == 42425, "Block-on-failure kernel stall error did not propagate")
+    }
+    let stallLog = LogReader.format("{\"event\":\"pf_kernel_stall\",\"level\":\"critical\",\"message\":\"/sbin/pfctl -sr timed out after 2.0s\",\"details\":{\"stalled_pid\":42425,\"command\":\"/sbin/pfctl -sr\"}}")
+    let stallRecoveredLog = LogReader.format("{\"event\":\"pf_kernel_stall_recovered\",\"level\":\"warning\",\"message\":\"recovered\",\"details\":{\"stalled_pid\":42425}}")
+    try check(stallLog.contains("内核 PF 控制面卡死") && stallLog.contains("42425") && stallRecoveredLog.contains("42425"),
+              "PF kernel stall log formatting lost key diagnosis details")
+    print("PASS: kernel-stalled pfctl errors skip duplicate block invocations, track reap recovery, and format diagnostics")
+
     let missingStatus = try JSON.decode(StatusReport.self, from: Data("""
     {"state":"unknown","daemon_running":false,"reason":"status_unavailable: original read error"}
     """.utf8))
@@ -2180,6 +2213,53 @@ do {
               "Menu installation skipped recovery dependency preflight")
     print("PASS: failed recovery dependency preflight leaves installed files and services unchanged")
     print("PASS: menu-only installation updates the renderer without querying/restarting Gate or Guard")
+
+    try """
+    #!/bin/sh
+    if [ "$1" = --help ]; then printf '%s\\n' 'swiftbar restore-policy'; exit 0; fi
+    exit 1
+    """.write(to: menuProject.appendingPathComponent(".build/release/surge-guard"), atomically: true, encoding: .utf8)
+    chmod(menuProject.appendingPathComponent(".build/release/surge-guard").path, 0o700)
+    let gateInstallLog = menuProject.appendingPathComponent("gate-install-calls")
+    try """
+    #!/bin/sh
+    printf '%s\\n' "$*" >> '\(gateInstallLog.path)'
+    exit 0
+    """.write(to: menuProject.appendingPathComponent(".build/release/surge-gate"), atomically: true, encoding: .utf8)
+    chmod(menuProject.appendingPathComponent(".build/release/surge-gate").path, 0o700)
+
+    let standalonePlugins = reviewDirectory.appendingPathComponent("plugins-standalone")
+    try FileManager.default.createDirectory(at: standalonePlugins, withIntermediateDirectories: true)
+    let standaloneRun = try Command.run("/bin/sh", [installerPath.path, standalonePlugins.path], timeout: 10)
+    try check(standaloneRun.status == 0 &&
+              FileManager.default.isExecutableFile(atPath: standalonePlugins.appendingPathComponent("surge-guard.5s.sh").path) &&
+              (try String(contentsOf: gateInstallLog)).contains("install"),
+              "Standalone SwiftBar install failed to install Gate or surge-guard.5s.sh")
+
+    let combinedPlugins = reviewDirectory.appendingPathComponent("plugins-combined")
+    try FileManager.default.createDirectory(at: combinedPlugins, withIntermediateDirectories: true)
+    let combinedScript = combinedPlugins.appendingPathComponent("surge-control.30s.sh")
+    try "#!/bin/sh\n\"$HOME/Library/Application Support/SurgeGuard/bin/surge-guard-menu\" --section\n".write(to: combinedScript, atomically: true, encoding: .utf8)
+    chmod(combinedScript.path, 0o700)
+    let combinedRun = try Command.run("/bin/sh", [installerPath.path, combinedPlugins.path], timeout: 10)
+    try check(combinedRun.status == 0 &&
+              !FileManager.default.fileExists(atPath: combinedPlugins.appendingPathComponent("surge-guard.5s.sh").path) &&
+              combinedRun.output.contains("Combined SwiftBar plugin detected"),
+              "Combined SwiftBar plugin was not detected and received a duplicate surge-guard.5s.sh")
+
+    let staleStandalone = combinedPlugins.appendingPathComponent("surge-guard.5s.sh")
+    try "#!/bin/sh\necho stale\n".write(to: staleStandalone, atomically: true, encoding: .utf8)
+    chmod(staleStandalone.path, 0o700)
+    let combinedWithStale = try Command.run("/bin/sh", [installerPath.path, combinedPlugins.path], timeout: 10)
+    try check(combinedWithStale.status == 0 &&
+              combinedWithStale.output.contains("WARNING: standalone plugin") &&
+              (try String(contentsOf: staleStandalone)).contains("stale"),
+              "Combined plugin install overwrote or failed to warn about stale surge-guard.5s.sh")
+
+    let noPluginRun = try Command.run("/bin/sh", [installerPath.path, "--no-plugin"], timeout: 10)
+    try check(noPluginRun.status == 0 && noPluginRun.output.contains("without modifying SwiftBar plugin files"),
+              "--no-plugin mode failed")
+    print("PASS: install-user.sh auto-detects combined SwiftBar plugins, warns on stale duplicates, and supports --no-plugin")
     print("All checks passed. Live packet blocking has NOT been tested by this program.")
 } catch {
     fputs("FAIL: \(error)\n", stderr)

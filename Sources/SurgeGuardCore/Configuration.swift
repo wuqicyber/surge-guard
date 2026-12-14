@@ -266,3 +266,64 @@ public struct SessionObservation: Codable {
         return SessionObservation(policyFingerprint: try configuration.fingerprint(), mode: mode, enhancedMode: enhanced, routes: routes)
     }
 }
+
+public struct RouteDecisionLogTracker {
+    public struct Event: Equatable {
+        public let suppressedNodeOnlyChanges: Int
+        public init(suppressedNodeOnlyChanges: Int) {
+            self.suppressedNodeOnlyChanges = suppressedNodeOnlyChanges
+        }
+    }
+
+    private struct StructuralRoute: Equatable {
+        let url: String
+        let expectedGroup: String
+        let actualGroup: String?
+        let ready: Bool
+        let reason: String
+    }
+
+    private struct StructuralKey: Equatable {
+        let mode: String
+        let routes: [StructuralRoute]
+    }
+
+    public let nodeOnlyThrottleSeconds: Double
+    private var lastStructural: StructuralKey?
+    private var lastFinals: [String?]?
+    private var lastLoggedAt: Double?
+    private var suppressedNodeOnlyChanges = 0
+
+    public init(nodeOnlyThrottleSeconds: Double = 300) {
+        self.nodeOnlyThrottleSeconds = nodeOnlyThrottleSeconds
+    }
+
+    public mutating func observe(session: SessionObservation, now: Double) -> Event? {
+        let structural = StructuralKey(
+            mode: session.mode,
+            routes: session.routes.map {
+                StructuralRoute(url: $0.url, expectedGroup: $0.expectedGroup,
+                                actualGroup: $0.actualGroup, ready: $0.ready, reason: $0.reason)
+            }
+        )
+        let finals = session.routes.map(\.finalPolicy)
+        if structural != lastStructural {
+            let suppressed = suppressedNodeOnlyChanges
+            suppressedNodeOnlyChanges = 0
+            lastStructural = structural
+            lastFinals = finals
+            lastLoggedAt = now
+            return Event(suppressedNodeOnlyChanges: suppressed)
+        }
+        guard finals != lastFinals else { return nil }
+        lastFinals = finals
+        if let lastLoggedAt, now >= lastLoggedAt, now - lastLoggedAt < nodeOnlyThrottleSeconds {
+            suppressedNodeOnlyChanges += 1
+            return nil
+        }
+        let suppressed = suppressedNodeOnlyChanges
+        suppressedNodeOnlyChanges = 0
+        lastLoggedAt = now
+        return Event(suppressedNodeOnlyChanges: suppressed)
+    }
+}

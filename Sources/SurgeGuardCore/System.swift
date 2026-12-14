@@ -9,6 +9,72 @@ public struct CommandResult {
     public var output: String { String(decoding: outputData, as: UTF8.self) }
     public let diagnostics: String
     public var combined: String { output + diagnostics }
+
+    fileprivate func checkedOutput(_ invocation: String) throws -> String {
+        guard status == 0 else { throw GuardError("\(invocation) failed: \(combined.trimmingCharacters(in: .whitespacesAndNewlines))") }
+        return output
+    }
+}
+
+public final class StalledProcess: @unchecked Sendable {
+    public let pid: pid_t
+    public let executable: String
+    public let invocation: String
+    private let lock = NSLock()
+    private var reaped = false
+    private var handlers: [() -> Void] = []
+
+    public init(pid: pid_t, executable: String, invocation: String) {
+        self.pid = pid
+        self.executable = executable
+        self.invocation = invocation
+    }
+
+    public var isReaped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return reaped
+    }
+
+    public func onReap(_ handler: @escaping () -> Void) {
+        lock.lock()
+        if reaped {
+            lock.unlock()
+            handler()
+            return
+        }
+        handlers.append(handler)
+        lock.unlock()
+    }
+
+    public func markReaped() {
+        lock.lock()
+        guard !reaped else {
+            lock.unlock()
+            return
+        }
+        reaped = true
+        let pending = handlers
+        handlers.removeAll()
+        lock.unlock()
+        pending.forEach { $0() }
+    }
+}
+
+public struct CommandStallError: Error, CustomStringConvertible {
+    public let invocation: String
+    public let timeout: TimeInterval
+    public let process: StalledProcess
+
+    public init(invocation: String, timeout: TimeInterval, process: StalledProcess) {
+        self.invocation = invocation
+        self.timeout = timeout
+        self.process = process
+    }
+
+    public var description: String {
+        "\(invocation) timed out after \(timeout)s (unreaped child pid \(process.pid))"
+    }
 }
 
 public enum Command {
@@ -65,26 +131,32 @@ public enum Command {
         var pid: pid_t = 0
         let spawned = posix_spawn(&pid, executable, &actions, &attributes, argv, env)
         guard spawned == 0 else { throw GuardError("Cannot launch \(invocation): errno \(spawned)") }
-        defer {
+        var childHandled = false
+        func cleanupChild() -> StalledProcess? {
+            guard !childHandled else { return nil }
+            childHandled = true
             kill(-pid, SIGKILL)
             kill(pid, SIGKILL)
             var status: Int32 = 0
-            let deadline = SystemClock.seconds + 1
+            let reapDeadline = SystemClock.seconds + 1
             var reaped = false
             repeat {
                 let result = waitpid(pid, &status, WNOHANG)
                 if result == pid || (result < 0 && errno == ECHILD) { reaped = true; break }
                 usleep(1_000)
-            } while SystemClock.seconds < deadline
-            if !reaped {
-                // A kernel-stalled child must not hold command pipes or the caller indefinitely.
-                let child = pid
-                DispatchQueue.global(qos: .utility).async {
-                    var status: Int32 = 0
-                    while waitpid(child, &status, 0) < 0 && errno == EINTR {}
-                }
+            } while SystemClock.seconds < reapDeadline
+            guard !reaped else { return nil }
+            // A kernel-stalled child must not hold command pipes or the caller indefinitely.
+            let stalled = StalledProcess(pid: pid, executable: executable, invocation: invocation)
+            let child = pid
+            DispatchQueue.global(qos: .utility).async {
+                var status: Int32 = 0
+                while waitpid(child, &status, 0) < 0 && errno == EINTR {}
+                stalled.markReaped()
             }
+            return stalled
         }
+        defer { _ = cleanupChild() }
         try output.fileHandleForWriting.close()
         try errors.fileHandleForWriting.close()
         try stdin.fileHandleForReading.close()
@@ -134,7 +206,12 @@ public enum Command {
                                      diagnostics: String(decoding: captures[1], as: UTF8.self))
             }
             let now = SystemClock.seconds
-            guard now < deadline else { throw GuardError("\(invocation) timed out after \(timeout)s") }
+            guard now < deadline else {
+                if let stalled = cleanupChild() {
+                    throw CommandStallError(invocation: invocation, timeout: timeout, process: stalled)
+                }
+                throw GuardError("\(invocation) timed out after \(timeout)s")
+            }
             if let exitedAt, now - exitedAt >= 1 { throw GuardError("\(invocation) output pipes did not close") }
             var descriptors = [pollfd(fd: eof[0] ? -1 : outFD, events: Int16(POLLIN), revents: 0),
                                pollfd(fd: eof[1] ? -1 : errFD, events: Int16(POLLIN), revents: 0),
@@ -148,8 +225,7 @@ public enum Command {
                                input: String? = nil, timeout: TimeInterval = 2) throws -> String {
         let result = try run(executable, arguments, input: input, timeout: timeout)
         let invocation = ([executable] + arguments).joined(separator: " ")
-        guard result.status == 0 else { throw GuardError("\(invocation) failed: \(result.combined.trimmingCharacters(in: .whitespacesAndNewlines))") }
-        return result.output
+        return try result.checkedOutput(invocation)
     }
 }
 
@@ -196,8 +272,43 @@ public enum Probe {
             throw GuardError("Surge CLI queries must run as the console user")
         }
         return try SessionObservation.collect(configuration: configuration) { arguments in
-            try Command.checked(surgeCLI, arguments)
+            try surgeCLIQuery(arguments)
         }
+    }
+
+    public static func surgeCLIQuery(_ arguments: [String],
+                                     timeout: TimeInterval = 2,
+                                     retryDelays: [TimeInterval] = [0.025, 0.05],
+                                     now: () -> Double = { SystemClock.seconds },
+                                     sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                                     run: ([String], TimeInterval) throws -> CommandResult = {
+                                         try Command.run(surgeCLI, $0, timeout: $1)
+                                     }) throws -> String {
+        guard timeout.isFinite, timeout > 0 else {
+            throw GuardError("Invalid Surge CLI query timeout")
+        }
+        let deadline = now() + timeout
+        let invocation = ([surgeCLI] + arguments).joined(separator: " ")
+        let unavailable = "Surge isn't running on the local machine."
+        var result = try run(arguments, timeout)
+        for delay in retryDelays {
+            guard result.status != 0 else { return result.output }
+            let diagnostic = result.combined.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Surge closes internal-controller.sock right after send(), causing ENOTCONN on LOCAL_PEERTOKEN under CPU load.
+            guard diagnostic == unavailable || diagnostic == unavailable + " Use --remote to specify a remote target." else {
+                return try result.checkedOutput(invocation)
+            }
+            var remaining = deadline - now()
+            guard remaining > 0 else { break }
+            if delay > 0 {
+                guard remaining > delay else { break }
+                sleep(delay)
+                remaining = deadline - now()
+                guard remaining > 0 else { break }
+            }
+            result = try run(arguments, remaining)
+        }
+        return try result.checkedOutput(invocation)
     }
 
     public static func privilegedSession(configuration: Configuration, helperPath: String = Paths.binary) throws -> SessionObservation {

@@ -89,6 +89,29 @@ public struct GuardSnapshot: Codable {
     }
 }
 
+public enum SnapshotPublishPolicy {
+    public static func shouldPublish(now: Double,
+                                     lastPublishedAt: Double?,
+                                     lastPublishedFirewallVerified: Double?,
+                                     firewallVerified: Double,
+                                     changed: Bool,
+                                     routesMode: Bool,
+                                     sessionChecked: Double?) -> Bool {
+        if changed || lastPublishedAt == nil { return true }
+        let elapsed = now - lastPublishedAt!
+        if elapsed < 0 { return true }
+        if firewallVerified > (lastPublishedFirewallVerified ?? -Double.infinity),
+           now - (lastPublishedFirewallVerified ?? 0) >= 4.5 {
+            return true
+        }
+        if routesMode, let checked = sessionChecked, now >= checked {
+            if elapsed >= 1.8 && now - checked < 0.5 { return true }
+            return elapsed >= 2.2
+        }
+        return elapsed >= 4.0
+    }
+}
+
 public struct StatusReport: Codable {
     public var state: String
     public var daemonRunning: Bool

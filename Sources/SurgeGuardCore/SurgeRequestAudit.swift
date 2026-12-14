@@ -66,7 +66,7 @@ public struct SurgeRequestAuditBatch: Codable {
             throw GuardError("Surge request audit requires the console user and verified Surge process")
         }
         let started = SystemClock.seconds
-        let response = try Command.checked(Probe.surgeCLI, ["--raw", "dump", "request"], timeout: 2)
+        let response = try Probe.surgeCLIQuery(["--raw", "dump", "request"], timeout: 2)
         guard try Probe.trustedSurgePID() == pid else { throw GuardError("Surge process changed during request audit") }
         return try parse(Data(response.utf8), surgePid: pid, started: started, completed: SystemClock.seconds)
     }

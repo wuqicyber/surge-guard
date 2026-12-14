@@ -49,7 +49,7 @@ public enum UserPaths {
         return fd
     }
 
-    public static func write(_ text: String, to path: String) throws {
+    public static func write(_ text: String, to path: String, sync: Bool = true) throws {
         try prepare()
         guard URL(fileURLWithPath: path).deletingLastPathComponent().path == directory else {
             throw GuardError("User state must be written inside its managed directory")
@@ -58,7 +58,7 @@ public enum UserPaths {
         if lstat(path, &info) == 0 {
             guard info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG else { throw GuardError("Unsafe user state file") }
         }
-        try AtomicFile.write(text, to: path, mode: 0o600)
+        try AtomicFile.write(text, to: path, mode: 0o600, sync: sync)
     }
 }
 
@@ -189,5 +189,53 @@ public struct GateStatusReport: Decodable {
         case "shutting_down": return "🟠 正在有序关机 / 重启"
         default: return "🟠 状态待验证"
         }
+    }
+}
+
+public struct GateStatusPublishTracker {
+    public struct SemanticKey: Equatable {
+        public let state: String
+        public let message: String
+        public let pending: [String]
+        public let surgePID: Int32?
+        public let surgeExpectedGroup: UInt32?
+        public let surgeVerified: Bool?
+        public let surgeReason: String?
+        public let update: GateUpdate?
+        public let pendingLaunch: GatePendingLaunch?
+        public let systemUpdateId: UUID?
+
+        public init(state: String, message: String, pending: [String], surge: GateSurgeIdentity?,
+                    update: GateUpdate?, pendingLaunch: GatePendingLaunch?, systemUpdateId: UUID?) {
+            self.state = state
+            self.message = message
+            self.pending = pending
+            self.surgePID = surge?.pid
+            self.surgeExpectedGroup = surge?.expectedGroup
+            self.surgeVerified = surge?.verified
+            self.surgeReason = surge?.reason
+            self.update = update
+            self.pendingLaunch = pendingLaunch
+            self.systemUpdateId = systemUpdateId
+        }
+    }
+
+    public let heartbeatSeconds: Double
+    private var lastKey: SemanticKey?
+    private var lastPublishedAt: Double?
+
+    public init(heartbeatSeconds: Double = 5) {
+        self.heartbeatSeconds = heartbeatSeconds
+    }
+
+    public func shouldPublish(_ key: SemanticKey, now: Double) -> Bool {
+        guard let lastKey, let lastPublishedAt else { return true }
+        if key != lastKey || now < lastPublishedAt { return true }
+        return now - lastPublishedAt >= heartbeatSeconds
+    }
+
+    public mutating func recordPublished(_ key: SemanticKey, at now: Double) {
+        lastKey = key
+        lastPublishedAt = now
     }
 }

@@ -2941,3 +2941,80 @@ Mirroring end-to-end reconnection acceptance after system Guard deployment.
   processes, and the independent recovery preflight passed.
 
 A new login cycle and visual menu inspection were not performed.
+
+## 2026-12-13 — Intermittent local Surge CLI probe failures
+
+The installed Guard logged 129 local-controller failures between 17:11:48
+and 17:21:53 HST while the same Surge process remained running. The median
+duration of those failed Guard queries was about 297 ms. Both status and
+rule-explanation reads were affected. The logs identify the failed local
+control query, with insufficient detail to identify which part of the local
+handshake failed. Guard's first failed read invalidated the route result and
+caused repeated block/allow transitions.
+
+The route probe now retries the CLI's specific local-controller error once
+within the original per-command timeout. A successful retry still goes through
+normal response and policy validation. The daemon's three-second expiry from
+dispatch, generation checks, and fail-closed handling still apply.
+
+Performed:
+
+- With Guard manually unlocked, 168 individual CLI reads succeeded at
+  concurrency levels of one, two, and four. The installed console-user helper
+  returned matching routes in 24 read-only calls. Another 24 direct console-user
+  checks through the patched probe returned ready results. These checks did not
+  reproduce the original local-controller error.
+- The regression fixture recovered from an injected first failure, verified
+  the remaining time passed to the retry, and rejected persistent, expired and
+  unrelated failures.
+- `scripts/check.sh` passed, including the warnings-as-errors release build,
+  command timeout and pipe regressions, and CLI validation.
+
+Not performed: deployment, re-enabling Guard, reproducing the live failure
+with protection enabled, or live PF enforcement acceptance.
+
+## 2026-12-13 — Stepped CLI retries, dirty-page reduction, PF stall handling and combined SwiftBar install
+
+Follow-up fixes on top of `a0e76d1` and `0e18a76`:
+
+- Extended `Probe.surgeCLIQuery` to at most two stepped retries (`25 ms`, `50 ms`)
+  within the original command timeout and shared it across route probes, egress
+  domain lookups, packet-audit request snapshots and `diagnose`.
+- Coalesced per-connection `finalPolicy`-only `route_decision_changed` events
+  (`RouteDecisionLogTracker`, 300 s window, carrying suppressed counts while
+  keeping structural group/mode/readiness changes immediate) and replaced 1 Hz
+  status writes with freshness-preserving publish policies (`SnapshotPublishPolicy`,
+  `GateStatusPublishTracker`, ephemeral `sync: false` for status heartbeats, and
+  unchanged-session skip in Gate).
+- Distinguished unreaped kernel-stalled `CommandStallError` timeouts in
+  `Command.run` and `Firewall.preparingAttachment` so `Daemon` removes
+  `status.json`, logs `pf_kernel_stall`, skips duplicate `pfctl` block spawns,
+  and resumes reconciliation when `waitpid` reaps the stalled child.
+- Updated `scripts/install-user.sh` to auto-detect combined SwiftBar plugins
+  invoking `surge-guard-menu`, warn on stale standalone duplicates, and support
+  `--no-plugin` while keeping `--menu-only` and `--recovery-only` unchanged.
+
+Performed:
+
+- `./scripts/check.sh` passed (127 PASS records including new CLI retry,
+  route-log coalescing, snapshot publish cadence, kernel-stall propagation and
+  combined-plugin installer fixtures; C launcher `-Wall -Wextra -Werror`;
+  release `-warnings-as-errors`; lock/CLI/SwiftBar/shell checks; `git diff --check`).
+- Read-only `.build/release/surge-guard check --json` returned `ready: true`
+  with `vif_lockdown.state: "active"` against the local Surge 6.13.0 session.
+- Local deployment sequence completed: `./scripts/install-user.sh --recovery-only`
+  and `surge-guard-action check-recovery`, privileged `sudo .build/release/surge-guard install`,
+  and `./scripts/install-user.sh`. Verified matching SHA-256 digests for
+  installed `surge-guard`, `surge-guard-launch` and `surge-gate`; live
+  `install-user.sh` detected the existing combined SwiftBar plugin, skipped
+  writing standalone `surge-guard.5s.sh`, and warned about the existing
+  standalone copy.
+- Post-deploy runtime checks confirmed `surge-guard` in `allowed`
+  (`enforcement: "persistent_tcp_egress"`, `vif_lockdown.state: "active"`),
+  `surge-gate` in `ready` (`fresh: true`, `surge.verified: true`), and SwiftBar
+  `--section` rendering fresh PF and route status. A 10-second live inode sample
+  observed 6 `status.json` publishes in `routes` mode (2 s steady intervals plus
+  5 s PF audit refreshes) and 1 `gate-status.json` publish (5 s heartbeat).
+
+Not performed: live kernel PF-lock deadlock reproduction, live PF packet-block
+enforcement acceptance, or a 24-hour post-deploy dirty-page soak.

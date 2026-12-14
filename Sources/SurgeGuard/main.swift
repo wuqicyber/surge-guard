@@ -38,10 +38,12 @@ final class Daemon {
     var latestAcceptedProbeDispatch: Double = 0
     var lastProbeTimedOut = false
     var generation = 0
-    var nextPublish: Double = 0
+    var lastPublishedAt: Double?
+    var lastPublishedFirewallVerified: Double?
+    var lastPublishedMode = ""
     var lastProbeError = ""
     var lastSessionProbeDetails: [String: Any] = [:]
-    var lastRoutes = ""
+    var routeLogTracker = RouteDecisionLogTracker()
     var egressSampling = false
     var nextEgressSample: Double = 0
     var nextEgressSummary: Double = 0
@@ -55,20 +57,63 @@ final class Daemon {
     var lastVIFLockdown: VIFLockdownStatus?
     var lastPublishedVIFLockdown: VIFLockdownStatus?
     var lastVIFLockdownProbeFailure = ""
+    var stalledPF: StalledProcess?
+    var pfStallStartedUptime: Double?
+    var initialPreparationDone = false
 
     init() throws {
         lock = try RuntimeLock()
         try RootFiles.preparePublicState()
         try RootFiles.verify(Policy.anchorPath)
+        do {
+            try prepareInitialFirewallState()
+        } catch let stall as CommandStallError where stall.process.executable == "/sbin/pfctl" {
+            enterPFKernelStall(stall)
+        }
+    }
+
+    func prepareInitialFirewallState() throws {
         systemUpdate = try SystemUpdate.loadProtectingOnFailure { try firewall.prepareBlocking() }
         if systemUpdate?.phase == .active {
             try firewall.suspendForSystemUpdate()
             firewallVerified = SystemClock.seconds
+            initialPreparationDone = true
             return
         }
         try firewall.prepareBlocking()
         firewallVerified = SystemClock.seconds
+        initialPreparationDone = true
         EventLog.write("daemon_started", message: "Blocked before checking Surge", details: ["run_id": runID])
+    }
+
+    func enterPFKernelStall(_ error: CommandStallError) {
+        allowed = false
+        invalidateSession()
+        lastPublishedAt = nil
+        lastPublishedFirewallVerified = nil
+        lastPublishedMode = ""
+        try? FileManager.default.removeItem(atPath: Paths.snapshot)
+        guard stalledPF?.pid != error.process.pid else { return }
+        stalledPF = error.process
+        let started = SystemClock.seconds
+        pfStallStartedUptime = started
+        let stalledPID = error.process.pid
+        EventLog.write("pf_kernel_stall", level: "critical", message: String(describing: error),
+                       details: ["run_id": runID, "stalled_pid": stalledPID, "command": error.invocation,
+                                 "timeout_seconds": error.timeout,
+                                 "impact": "pf_control_stalled; status_removed; waiting_for_reap_without_spawning_pfctl"])
+        error.process.onReap { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.stalledPF?.pid == stalledPID else { return }
+                let durationMs = max(0, (SystemClock.seconds - (self.pfStallStartedUptime ?? started)) * 1000)
+                self.stalledPF = nil
+                self.pfStallStartedUptime = nil
+                EventLog.write("pf_kernel_stall_recovered", level: "warning",
+                               message: "Unreaped pfctl exited; resuming fail-closed PF reconciliation",
+                               details: ["run_id": self.runID, "stalled_pid": stalledPID, "stalled_duration_ms": durationMs])
+                self.reconcile(forceFirewallAudit: true)
+            }
+        }
     }
 
     func surgeProcessTrusted() throws -> Bool {
@@ -179,11 +224,15 @@ final class Daemon {
                                    details: ["duration_ms": String(Int((SystemClock.seconds - started) * 1000)), "run_id": self.runID])
                 }
                 self.lastProbeError = self.session == nil ? self.sessionFailure : ""
-                if let session = self.session, let routes = try? JSON.encode(session.routes), routes != self.lastRoutes {
-                    EventLog.write("route_decision_changed", message: "Surge rule decision updated",
-                                   details: ["routes": (try? JSONSerialization.jsonObject(with: Data(routes.utf8))) ?? [],
-                                             "outbound_mode": session.mode, "run_id": self.runID])
-                    self.lastRoutes = routes
+                if let session = self.session,
+                   let change = self.routeLogTracker.observe(session: session, now: delivered),
+                   let routes = try? JSON.encode(session.routes) {
+                    var details: [String: Any] = ["routes": (try? JSONSerialization.jsonObject(with: Data(routes.utf8))) ?? [],
+                                                  "outbound_mode": session.mode, "run_id": self.runID]
+                    if change.suppressedNodeOnlyChanges > 0 {
+                        details["suppressed_node_only_changes"] = change.suppressedNodeOnlyChanges
+                    }
+                    EventLog.write("route_decision_changed", message: "Surge rule decision updated", details: details)
                 }
                 self.reconcile()
             }
@@ -298,7 +347,15 @@ final class Daemon {
 
     func reconcile(forceFirewallAudit: Bool = false, lossReason: String? = nil, detectedAt: Double? = nil) {
         defer { surgeExitDetectedAt = nil }
+        if let stalled = stalledPF, !stalled.isReaped {
+            allowed = false
+            try? FileManager.default.removeItem(atPath: Paths.snapshot)
+            return
+        }
         do {
+            if !initialPreparationDone {
+                try prepareInitialFirewallState()
+            }
             systemUpdate = try SystemUpdate.load()
             if let maintenance = systemUpdate, maintenance.phase == .active {
                 allowed = false
@@ -307,16 +364,26 @@ final class Daemon {
                     if try !firewall.systemUpdateSuspended() { try firewall.suspendForSystemUpdate() }
                     firewallVerified = SystemClock.seconds
                 }
-                if SystemClock.seconds >= nextPublish {
-                    let vifLockdown = probeVIFLockdown()
+                let publishNow = SystemClock.seconds
+                let vifLockdown = probeVIFLockdown()
+                let maintenanceChanged = lastPublishedMode != "maintenance" || vifLockdown != lastPublishedVIFLockdown
+                if SnapshotPublishPolicy.shouldPublish(now: publishNow,
+                                                       lastPublishedAt: lastPublishedAt,
+                                                       lastPublishedFirewallVerified: lastPublishedFirewallVerified,
+                                                       firewallVerified: firewallVerified,
+                                                       changed: maintenanceChanged,
+                                                       routesMode: false,
+                                                       sessionChecked: nil) {
                     let snapshot = GuardSnapshot(runId: runID, firewallVerifiedUptime: firewallVerified, allowed: false,
                                                  configurationMode: "maintenance", readiness: nil, session: nil,
                                                  reasons: ["System update maintenance; all applications may connect directly"],
                                                  enforcement: "os_update_maintenance", systemUpdateId: maintenance.id,
                                                  vifLockdown: vifLockdown)
-                    try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644)
+                    try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644, sync: false)
                     lastPublishedVIFLockdown = vifLockdown
-                    nextPublish = SystemClock.seconds + 1
+                    lastPublishedAt = SystemClock.seconds
+                    lastPublishedFirewallVerified = firewallVerified
+                    lastPublishedMode = "maintenance"
                 }
                 return
             }
@@ -335,7 +402,11 @@ final class Daemon {
                                              lanTcpEnabled: configuration?.allowsLANTCP, lanTcpBindings: firewall.lanTCPBindings,
                                              systemUpdateId: systemUpdate?.id, usbTcpBindings: firewall.usbTCPBindings,
                                              awdlTcpBindings: firewall.awdlTCPBindings)
-                try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644)
+                try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644, sync: false)
+                lastPublishedAt = SystemClock.seconds
+                lastPublishedFirewallVerified = firewallVerified
+                lastPublishedVIFLockdown = nil
+                lastPublishedMode = configuration?.mode ?? "invalid"
                 EventLog.write("readiness_loss_blocked", level: "warning", message: loss,
                                details: ["run_id": runID, "detected_uptime": received, "pf": "blocked",
                                          "allow_lan_tcp": configuration?.allowsLANTCP ?? false,
@@ -358,6 +429,7 @@ final class Daemon {
                 nextFirewallAudit = now + 5
                 let auditMatches: Bool
                 do { auditMatches = try firewall.unchanged() }
+                catch let stall as CommandStallError { throw stall }
                 catch {
                     auditMatches = false
                     EventLog.write("pf_audit_failed", level: "warning", message: "PF audit failed (\(error)); blocking before continuing", details: ["run_id": runID])
@@ -479,7 +551,10 @@ final class Daemon {
                 }
             }
             if !allowed, reasons.isEmpty, observation?.ready == true, config != nil {
-                firewall.recordBlockedTraffic(phase: "before_allow")
+                if let stall = firewall.recordBlockedTraffic(phase: "before_allow") {
+                    enterPFKernelStall(stall)
+                    return
+                }
                 // Optional evidence collection must not reopen using stale readiness or route results.
                 do {
                     observation = try Probe.readiness(trustedProcess: surgeProcessTrusted(), store: store, kernelTrust: &kernelTrust)
@@ -509,9 +584,17 @@ final class Daemon {
                 firewallVerified = SystemClock.seconds
             }
             let reason = ready ? "allowed" : reasons.joined(separator: "; ")
-            if reason != lastReason || vifLockdown != lastPublishedVIFLockdown || SystemClock.seconds >= nextPublish {
+            let currentMode = config?.mode ?? "invalid"
+            let snapshotChanged = reason != lastReason || vifLockdown != lastPublishedVIFLockdown || currentMode != lastPublishedMode
+            if SnapshotPublishPolicy.shouldPublish(now: SystemClock.seconds,
+                                                   lastPublishedAt: lastPublishedAt,
+                                                   lastPublishedFirewallVerified: lastPublishedFirewallVerified,
+                                                   firewallVerified: firewallVerified,
+                                                   changed: snapshotChanged,
+                                                   routesMode: config?.mode == "routes",
+                                                   sessionChecked: session == nil ? nil : sessionChecked) {
                 let snapshot = GuardSnapshot(runId: runID, firewallVerifiedUptime: firewallVerified, allowed: allowed,
-                                             configurationMode: config?.mode ?? "invalid", readiness: observation, session: session, reasons: reasons,
+                                             configurationMode: currentMode, readiness: observation, session: session, reasons: reasons,
                                              enforcement: config?.enforcement ?? "surge_readiness_gate",
                                              lanTcpEnabled: config?.allowsLANTCP, lanTcpBindings: firewall.lanTCPBindings,
                                              systemUpdateId: systemUpdate?.id, usbTcpBindings: firewall.usbTCPBindings,
@@ -519,9 +602,11 @@ final class Daemon {
                                              sessionCheckedUptime: session == nil ? nil : sessionChecked,
                                              awdlTcpBindings: firewall.awdlTCPBindings,
                                              vifLockdown: vifLockdown)
-                try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644)
+                try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644, sync: false)
                 lastPublishedVIFLockdown = vifLockdown
-                nextPublish = SystemClock.seconds + 1
+                lastPublishedAt = SystemClock.seconds
+                lastPublishedFirewallVerified = firewallVerified
+                lastPublishedMode = currentMode
             }
             if reason != lastReason {
                 var details: [String: Any] = ["run_id": runID, "mode": config?.mode ?? "invalid", "pf": ready ? "allowed" : "blocked",
@@ -544,7 +629,13 @@ final class Daemon {
                 EventLog.write("gate_changed", level: ready ? "info" : "warning", message: reason, details: details)
                 lastReason = reason
             }
-            if !allowed { firewall.recordBlockedTraffic() }
+            if !allowed, let stall = firewall.recordBlockedTraffic() {
+                enterPFKernelStall(stall)
+                return
+            }
+        } catch let stall as CommandStallError where stall.process.executable == "/sbin/pfctl" {
+            enterPFKernelStall(stall)
+            return
         } catch {
             if (try? SystemUpdate.load())?.phase == .active {
                 EventLog.write("system_update_unverified", level: "error", message: "Maintenance remains requested; release not verified: \(error)")
@@ -566,7 +657,7 @@ final class Daemon {
     }
 
     func observeEgress() {
-        guard systemUpdate?.phase != .active else { return }
+        guard systemUpdate?.phase != .active, stalledPF?.isReaped != false else { return }
         let now = SystemClock.seconds
         guard !egressSampling, now >= nextEgressSample else { return }
         egressSampling = true
@@ -665,6 +756,11 @@ final class Daemon {
             let handler = DispatchSource.makeSignalSource(signal: number, queue: .main)
             handler.setEventHandler { [weak self] in
                 do {
+                    if self?.stalledPF?.isReaped == false {
+                        try? FileManager.default.removeItem(atPath: Paths.snapshot)
+                        EventLog.write("pf_unverified", level: "critical", message: "Shutdown during PF kernel stall; skipped pfctl block")
+                        exit(1)
+                    }
                     let maintenance = (try? SystemUpdate.load())?.phase == .active
                     if !maintenance { try self?.firewall.block() }
                     try? FileManager.default.removeItem(atPath: Paths.snapshot)

@@ -318,10 +318,18 @@ struct GateStatus: Codable {
     var pid = getpid()
 }
 
+var gateStatusPublisher = GateStatusPublishTracker()
+var lastSavedSession: (apps: [String], pending: [String])?
+
 func publish(_ state: String, _ message: String, pending: [String], surge: GateSurgeIdentity? = nil, update: GateUpdate? = nil,
-             pendingLaunch: GatePendingLaunch? = nil, systemUpdateId: UUID? = nil) throws {
+             pendingLaunch: GatePendingLaunch? = nil, systemUpdateId: UUID? = nil, force: Bool = false) throws {
+    let now = SystemClock.seconds
+    let key = GateStatusPublishTracker.SemanticKey(state: state, message: message, pending: pending, surge: surge,
+                                                   update: update, pendingLaunch: pendingLaunch, systemUpdateId: systemUpdateId)
+    guard force || gateStatusPublisher.shouldPublish(key, now: now) else { return }
     try UserPaths.write(try JSON.encode(GateStatus(state: state, message: message, pending: pending, surge: surge, update: update,
-                                                 pendingLaunch: pendingLaunch, systemUpdateId: systemUpdateId)), to: UserPaths.status)
+                                                 pendingLaunch: pendingLaunch, systemUpdateId: systemUpdateId)), to: UserPaths.status, sync: false)
+    gateStatusPublisher.recordPublished(key, at: now)
 }
 
 func readStatus() throws -> (status: GateStatus, running: Bool, fresh: Bool, servicePID: Int32?) {
@@ -371,11 +379,13 @@ func lock(_ name: String, timeout: TimeInterval = 0) throws -> Int32 {
     try UserPaths.lock(at: UserPaths.directory + "/" + name, timeout: timeout)
 }
 
-func saveSession(_ config: GateConfiguration, pending: [String], preserveSavedApps: Bool = false) throws {
+func saveSession(_ config: GateConfiguration, pending: [String], preserveSavedApps: Bool = false, skipIfUnchanged: Bool = false) throws {
     let existing = preserveSavedApps ? try GateSession.load().apps : []
     let excluded = Set(config.excludedApps + ["com.apple.finder", "com.nssurge.surge-mac"])
     let apps = Array(Set(try appIDs(config) + existing)).filter { !excluded.contains($0) }.sorted()
+    if skipIfUnchanged, let previous = lastSavedSession, previous.apps == apps, previous.pending == pending { return }
     try UserPaths.write(try GateSession(apps: apps, pending: pending).encoded(), to: UserPaths.session)
+    lastSavedSession = (apps, pending)
 }
 
 let shutdownPath = GateShutdownRequest.path
@@ -646,7 +656,7 @@ func run() throws {
                     lastGuardState = status.state
                 }
                 if SystemClock.seconds - lastSnapshot >= 30 {
-                    try saveSession(config, pending: pending)
+                    try saveSession(config, pending: pending, skipIfUnchanged: true)
                     lastSnapshot = SystemClock.seconds
                 }
             }

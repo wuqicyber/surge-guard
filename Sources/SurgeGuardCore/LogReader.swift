@@ -84,6 +84,8 @@ public enum LogReader {
                       "local_tcp_inventory_recovered": "本地 TCP 例外枚举已恢复",
                       "configuration_installed": "配置已应用", "rule_probe_failed": "分流查询失败",
                       "pf_reconciled": "PF 规则已重新校验", "pf_audit_failed": "PF 一致性检查失败，正在重新阻断",
+                      "pf_kernel_stall": "检测到内核 PF 控制面卡死，暂停重复派生 pfctl",
+                      "pf_kernel_stall_recovered": "内核卡死的 pfctl 已退出，恢复 PF 校验",
                       "pf_unverified": "无法确认防火墙保护",
                       "manual_unlock": "已手动解除保护", "restart_requested": "已请求正常重启",
                       "backup_created": "恢复备份已保存", "backup_restored": "已恢复上一次备份",
@@ -159,6 +161,12 @@ public enum LogReader {
             lines.append(permissionDenied ? "  原因：读取 status.json 时权限被拒绝（EACCES/13）" : serviceQueryFailed ? "  原因：无法查询系统守护进程状态" : "  原因：无法取得近期有效的系统门禁状态")
             lines.append("  影响：应用恢复暂停；这条日志本身不能判定网络已断开")
             lines.append("  处理：待读取恢复后继续；持续出现时查看完整诊断")
+        } else if event == "pf_kernel_stall" {
+            lines.append("  原因：\(text(message))")
+            lines.append("  进程：滞留 pfctl PID \(text(details["stalled_pid"]))（命令：\(text(details["command"]))）")
+            lines.append("  处理：已移除状态缓存并暂停派生新的 pfctl，等待内核锁释放回收该进程；若长期不恢复需重启 macOS")
+        } else if event == "pf_kernel_stall_recovered" {
+            lines.append("  状态：原卡死 pfctl（PID \(text(details["stalled_pid"]))）已退出，正在重新执行 PF 阻断与校验")
         } else if event == "local_tcp_inventory_failed" || event == "local_tcp_inventory_recovered" {
             lines.append(event == "local_tcp_inventory_failed" ? "  影响：已撤销枚举失败的本地 TCP 例外；公网放行仍由原有 Surge 与分流检查决定" : "  状态：本地 TCP 例外已按当前接口重新计算")
             if event == "local_tcp_inventory_failed" {

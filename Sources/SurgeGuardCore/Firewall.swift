@@ -38,7 +38,7 @@ public enum RootFiles {
         }
     }
 
-    public static func write(_ value: String, to path: String, mode: mode_t = 0o600) throws {
+    public static func write(_ value: String, to path: String, mode: mode_t = 0o600, sync: Bool = true) throws {
         // The parent is root-owned, so atomic replacement cannot be redirected
         // by an unprivileged process. Existing symlinks are always refused.
         try verify(URL(fileURLWithPath: path).deletingLastPathComponent().path, directory: true)
@@ -47,7 +47,7 @@ public enum RootFiles {
         if lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFLNK {
             throw GuardError("Refusing symbolic link: \(path)")
         }
-        try AtomicFile.write(value, to: path, mode: mode)
+        try AtomicFile.write(value, to: path, mode: mode, sync: sync)
     }
 
     public static func prepareRuntime() throws {
@@ -258,10 +258,14 @@ public final class Firewall {
 
     public static func preparingAttachment(_ prepare: () throws -> Void, blockOnFailure: () throws -> Void) throws {
         do { try prepare() }
+        catch let stall as CommandStallError {
+            throw stall
+        }
         catch {
             let failure = String(describing: error)
             // An old live attachment may still allow traffic even when disk recovery cannot proceed.
             do { try blockOnFailure() }
+            catch let stall as CommandStallError { throw stall }
             catch { throw GuardError("PF attachment preparation failed: \(failure); blocking could not be verified: \(error)") }
             throw GuardError("PF attachment preparation failed: \(failure); blocking verified, repair is still required")
         }
@@ -518,10 +522,11 @@ public final class Firewall {
                              labelPrefix: "surge-guard-awdl-", failureMessage: "AWDL TCP rules were not verified")
     }
 
-    public func recordBlockedTraffic(phase: String = "periodic") {
-        guard let blockID else { return }
+    @discardableResult
+    public func recordBlockedTraffic(phase: String = "periodic") -> CommandStallError? {
+        guard let blockID else { return nil }
         let now = SystemClock.seconds
-        guard phase != "periodic" || now >= nextBlockCounterSample else { return }
+        guard phase != "periodic" || now >= nextBlockCounterSample else { return nil }
         nextBlockCounterSample = now + 5
         do {
             let output = try Command.checked("/sbin/pfctl", ["-a", Policy.anchor, "-s", "labels"], timeout: 1)
@@ -532,7 +537,7 @@ public final class Firewall {
             blockCounterFailure = ""
             blockCounters = counters
             blockCountersSampled = SystemClock.seconds
-            guard delta.packets > 0 || phase != "periodic" || recovered else { return }
+            guard delta.packets > 0 || phase != "periodic" || recovered else { return nil }
             let totals = try JSONSerialization.jsonObject(with: Data(JSON.encode(counters).utf8))
             let changes = try JSONSerialization.jsonObject(with: Data(JSON.encode(delta).utf8))
             var details: [String: Any] = ["block_id": blockID, "block_started_uptime": blockStarted,
@@ -542,6 +547,7 @@ public final class Firewall {
                                      "counter_continuity": blockCounterContinuity, "scope": "own_pf_block_rule_counters"]
             details["delta_baseline_uptime"] = baseline
             EventLog.write("pf_block_traffic", message: "PF block rule packet counters; endpoints and processes not captured", details: details)
+            return nil
         } catch {
             let reason = String(describing: error)
             if reason != blockCounterFailure || phase != "periodic" {
@@ -552,6 +558,7 @@ public final class Firewall {
             blockCounterContinuity = false
             blockCounters = nil
             blockCountersSampled = nil
+            return error as? CommandStallError
         }
     }
 

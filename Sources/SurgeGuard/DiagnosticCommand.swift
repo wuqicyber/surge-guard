@@ -53,7 +53,7 @@ enum DiagnosticCommand {
                     }
                     let remaining = deadline - SystemClock.seconds
                     if remaining <= 0 { break }
-                    let output = try Command.checked(Probe.surgeCLI, ["--raw", "log", "memory", "2000"], timeout: min(2, remaining))
+                    let output = try Probe.surgeCLIQuery(["--raw", "log", "memory", "2000"], timeout: min(2, remaining))
                     try report.ingestMemory(output)
                 } catch { report.unavailable("surge_memory", error: String(describing: error)) }
                 if SystemClock.seconds >= nextCheckpoint {
@@ -93,7 +93,7 @@ enum DiagnosticCommand {
                   let identity = try SurgeProcess.read(pid: pid) else {
                 throw GuardError("No verified Surge process in the current user session")
             }
-            var status = try object(Command.checked(Probe.surgeCLI, ["--raw", "status"]))
+            var status = try object(Probe.surgeCLIQuery(["--raw", "status"]))
             guard try Probe.trustedSurgePID() == pid, try SurgeProcess.read(pid: pid) == identity else {
                 throw GuardError("Surge process changed during diagnostic status query")
             }

@@ -195,6 +195,111 @@ func protectionTests() throws {
     try rejects { _ = try SessionObservation.collect(configuration: configuration) { _ in "{}" } }
     print("PASS: bounded concurrent rule queries preserve URL order, configuration binding and fail-closed errors")
 
+    let unavailable = try Command.run("/bin/sh", ["-c", "printf '%s\\n' \"$1\" >&2; exit 1", "fixture",
+                                                     "Surge isn't running on the local machine. Use --remote to specify a remote target."])
+    let otherFailure = try Command.run("/bin/sh", ["-c", "printf '%s\\n' 'Invalid controller response' >&2; exit 1"])
+    let freshResponse = try Command.run("/usr/bin/printf", ["%s", status])
+    let statusArguments = ["--raw", "status"]
+    var clock = 100.0
+    var budgets: [Double] = []
+    var sleeps: [TimeInterval] = []
+    let recoveredStatus = try Probe.surgeCLIQuery(statusArguments, now: { clock }, sleep: {
+        sleeps.append($0)
+        clock += $0
+    }) { arguments, timeout in
+        try check(arguments == statusArguments, "A retry changed the route probe command")
+        budgets.append(timeout)
+        clock += 0.25
+        return budgets.count < 3 ? unavailable : freshResponse
+    }
+    try check(recoveredStatus == status && sleeps == [0.025, 0.05] &&
+              budgets.count == 3 && abs(budgets[0] - 2.0) < 0.0001 &&
+              abs(budgets[1] - 1.725) < 0.0001 && abs(budgets[2] - 1.425) < 0.0001,
+              "Transient local controller failures did not recover within the original command budget and stepped backoff")
+
+    for (response, elapsed, expectedCalls) in [(unavailable, 0.25, 3), (unavailable, 1.98, 1), (unavailable, 2, 1), (otherFailure, 0.25, 1)] {
+        clock = 100
+        var attempts = 0
+        try rejects {
+            _ = try Probe.surgeCLIQuery(statusArguments, now: { clock }, sleep: { clock += $0 }) { _, _ in
+                attempts += 1
+                clock += elapsed
+                return response
+            }
+        }
+        try check(attempts == expectedCalls, "A persistent, expired or unrelated CLI failure was retried outside its bounds")
+    }
+    print("PASS: local Surge controller retry uses up to two stepped retries within the original query budget or fails closed")
+
+    var routeTracker = RouteDecisionLogTracker(nodeOnlyThrottleSeconds: 300)
+    let trackerConfig = Configuration(version: 1, mode: "routes",
+                                      routeChecks: [RouteCheck(url: "https://example.com", requiredGroup: "Proxy")])
+    func sampleSession(mode: String = "rule", group: String = "Proxy", finalNode: String) throws -> SessionObservation {
+        let statusJSON = "{\"mode\":\"\(mode)\",\"features\":{\"enhanced-mode\":true}}"
+        let routeJSON = "{\"rule-policy\":\"\(group)\",\"final\":\"\(finalNode)\",\"final-type\":\"ss\",\"steps\":[{\"group\":\"\(group)\",\"selected\":\"\(finalNode)\"}]}"
+        return try SessionObservation.collect(configuration: trackerConfig) { args in
+            args == ["--raw", "status"] ? statusJSON : routeJSON
+        }
+    }
+    try check(routeTracker.observe(session: try sampleSession(finalNode: "NodeA"), now: 10) == .init(suppressedNodeOnlyChanges: 0),
+              "Initial route decision was not logged")
+    try check(routeTracker.observe(session: try sampleSession(finalNode: "NodeA"), now: 11) == nil,
+              "Unchanged route decision logged again")
+    try check(routeTracker.observe(session: try sampleSession(finalNode: "NodeB"), now: 12) == nil &&
+              routeTracker.observe(session: try sampleSession(finalNode: "NodeC"), now: 13) == nil,
+              "Per-connection node rotation was not throttled")
+    try check(routeTracker.observe(session: try sampleSession(finalNode: "NodeD"), now: 310) == .init(suppressedNodeOnlyChanges: 2),
+              "Throttled node rotation did not flush with suppressed count after window elapsed")
+    try check(routeTracker.observe(session: try sampleSession(finalNode: "NodeE"), now: 315) == nil,
+              "Subsequent node rotation bypassed throttle window")
+    try check(routeTracker.observe(session: try sampleSession(group: "Other", finalNode: "NodeF"), now: 316) == .init(suppressedNodeOnlyChanges: 1),
+              "Structural group/readiness change was delayed by node-only throttling")
+    try check(routeTracker.observe(session: try sampleSession(mode: "direct", group: "Other", finalNode: "NodeF"), now: 317) == .init(suppressedNodeOnlyChanges: 0),
+              "Outbound mode change was delayed by node-only throttling")
+    print("PASS: route decision logging emits structural changes immediately and coalesces per-connection node churn")
+
+    try check(SnapshotPublishPolicy.shouldPublish(now: 100, lastPublishedAt: nil, lastPublishedFirewallVerified: nil,
+                                                  firewallVerified: 100, changed: false, routesMode: true, sessionChecked: 100),
+              "Initial snapshot publish was skipped")
+    try check(!SnapshotPublishPolicy.shouldPublish(now: 101.0, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
+                                                   firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 100.95),
+              "Routes-mode unchanged 1s tick published prematurely")
+    try check(SnapshotPublishPolicy.shouldPublish(now: 102.05, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
+                                                  firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 102.0),
+              "Routes-mode steady publish missed the fresh-probe 2s window")
+    try check(SnapshotPublishPolicy.shouldPublish(now: 102.3, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
+                                                  firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 101.5),
+              "Routes-mode fallback cap did not publish before 3s session freshness limit")
+    try check(!SnapshotPublishPolicy.shouldPublish(now: 103.5, lastPublishedAt: 100.0, lastPublishedFirewallVerified: 100.0,
+                                                   firewallVerified: 100.0, changed: false, routesMode: false, sessionChecked: nil) &&
+              SnapshotPublishPolicy.shouldPublish(now: 104.0, lastPublishedAt: 100.0, lastPublishedFirewallVerified: 100.0,
+                                                  firewallVerified: 100.0, changed: false, routesMode: false, sessionChecked: nil),
+              "Enhanced/maintenance publish cadence did not match 4s heartbeat")
+    try check(SnapshotPublishPolicy.shouldPublish(now: 105.0, lastPublishedAt: 104.0, lastPublishedFirewallVerified: 100.0,
+                                                  firewallVerified: 105.0, changed: false, routesMode: false, sessionChecked: nil),
+              "Fresh PF audit update was not published promptly before 8s snapshot expiry")
+    var gatePublish = GateStatusPublishTracker(heartbeatSeconds: 5)
+    let gateKeyA = GateStatusPublishTracker.SemanticKey(state: "ready", message: "0 application(s) pending", pending: [],
+                                                        surge: nil, update: nil, pendingLaunch: nil, systemUpdateId: nil)
+    let gateKeyB = GateStatusPublishTracker.SemanticKey(state: "waiting", message: "blocked", pending: [],
+                                                        surge: nil, update: nil, pendingLaunch: nil, systemUpdateId: nil)
+    try check(gatePublish.shouldPublish(gateKeyA, now: 10), "Initial Gate status publish was skipped")
+    gatePublish.recordPublished(gateKeyA, at: 10)
+    try check(!gatePublish.shouldPublish(gateKeyA, now: 14.9) && gatePublish.shouldPublish(gateKeyA, now: 15.0) &&
+              gatePublish.shouldPublish(gateKeyB, now: 11.0),
+              "Gate status heartbeat or immediate state-change publication failed")
+    let ephemeralDir = FileManager.default.temporaryDirectory.appendingPathComponent("surge-guard-nosync-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: ephemeralDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: ephemeralDir) }
+    let ephemeralPath = ephemeralDir.appendingPathComponent("status.json").path
+    try AtomicFile.write("{\"ok\":true}", to: ephemeralPath, mode: 0o644, sync: false)
+    var ephemeralStat = stat()
+    try check(lstat(ephemeralPath, &ephemeralStat) == 0 && (ephemeralStat.st_mode & 0o777) == 0o644 &&
+              String(contentsOfFile: ephemeralPath) == "{\"ok\":true}" &&
+              (try FileManager.default.contentsOfDirectory(atPath: ephemeralDir.path)) == ["status.json"],
+              "Ephemeral AtomicFile write failed to publish permissions or left staging files")
+    print("PASS: snapshot publish policies keep freshness bounds intact while eliminating 1 Hz redundant disk writes")
+
     var snapshot = GuardSnapshot(runId: "fixture", firewallVerifiedUptime: SystemClock.seconds, allowed: false,
                                  configurationMode: "routes", readiness: nil, session: observation, reasons: [],
                                  sessionCheckedUptime: 100)

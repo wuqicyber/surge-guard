@@ -14,7 +14,7 @@ if [ ! -x "$project_dir/.build/release/surge-guard" ]; then
     exit 1
 fi
 if [ "$#" -gt 1 ]; then
-    printf '%s\n' 'Usage: scripts/install-user.sh [--menu-only | --recovery-only | SWIFTBAR_PLUGIN_DIRECTORY]' >&2
+    printf '%s\n' 'Usage: scripts/install-user.sh [--menu-only | --recovery-only | --no-plugin | SWIFTBAR_PLUGIN_DIRECTORY]' >&2
     exit 1
 fi
 /bin/bash "$project_dir/integrations/swiftbar/surge-guard-action.sh" check-recovery
@@ -45,16 +45,38 @@ case "$("$guard_bin" --help 2>/dev/null || true)" in
 esac
 "$project_dir/.build/release/surge-gate" install
 printf '%s\n' 'Existing system policy, rule draft and persistent update pause are retained. Apply policy changes explicitly with configure.'
+if [ "${1:-}" = --no-plugin ]; then
+    printf '%s\n' 'User service and menu helpers installed without modifying SwiftBar plugin files.'
+    exit 0
+fi
 plugin_dir=${1:-$(/usr/bin/defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null || true)}
 if [ -z "$plugin_dir" ] || [ ! -d "$plugin_dir" ]; then
     printf '%s\n' 'No SwiftBar plugin directory found. The user service is installed; pass a plugin directory to install the menu.'
     exit 0
 fi
 plugin="$plugin_dir/surge-guard.5s.sh"
+combined_plugin=
+for candidate in "$plugin_dir"/*; do
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    case "$(basename -- "$candidate")" in
+        surge-guard.5s.sh|.*) continue ;;
+    esac
+    if /usr/bin/grep -Fq 'surge-guard-menu' "$candidate" 2>/dev/null; then
+        combined_plugin=$candidate
+        break
+    fi
+done
+if [ -n "$combined_plugin" ]; then
+    printf 'Combined SwiftBar plugin detected (%s); skipping standalone surge-guard.5s.sh to avoid duplicate menu icons.\n' "$combined_plugin"
+    if [ -f "$plugin" ]; then
+        printf 'WARNING: standalone plugin %s also exists; remove it if SwiftBar shows duplicate menu icons.\n' "$plugin"
+    fi
+    exit 0
+fi
 if [ -f "$plugin" ]; then
     mkdir -p "$user_dir/backups"
     cp -p "$plugin" "$user_dir/backups/surge-guard.$(date +%Y%m%d-%H%M%S).sh"
 fi
 install -m 700 "$project_dir/integrations/swiftbar/surge-guard.5s.sh" "$plugin"
 printf 'SwiftBar plugin installed: %s\n' "$plugin"
-printf '%s\n' 'Refresh SwiftBar. For one combined menu, use --menu-only instead and follow README.'
+printf '%s\n' 'Refresh SwiftBar. For one combined menu, invoke surge-guard-menu --section in your combined plugin or pass --no-plugin.'
