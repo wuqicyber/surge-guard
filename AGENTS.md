@@ -20,6 +20,7 @@
 - **PF isolation & fail-closed**: all PF changes stay inside anchor `io.github.surge-guard` (never globally disable PF or flush all state); route/policy/interface/signature errors always fail closed and never turn into ready/absent-route.
 - **Privilege drop & no secret leaks**: drop privileges before running user-owned Surge CLI; never commit real profiles, node credentials, private configs, machine paths or diagnostic bundles.
 - **Honest verification**: a condition check, running collector, unit test, or build pass is never proof of live PF protection or no-bypass coverage.
+- **Optional multi-machine release sync**: after authorized `git push origin main` and local verification, if `~/.local/bin/fleet-sync` is installed on the machine that made the change, publish the release metadata from that machine via `fleet-sync publish surge-guard --title "..." --changelog "..." --notes "..." --mark-installed` (keep all titles/changelogs/notes strictly generic — never include private domains, policy groups, proxy nodes, tokens, or local paths).
 
 ## Validation & Gate Table
 
