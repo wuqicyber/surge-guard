@@ -364,8 +364,16 @@ func protectionTests() throws {
                                                   firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 101.5,
                                                   lastPublishedSessionChecked: 100.0),
               "Routes-mode steady publish skipped a slow completed probe")
+    try check(SnapshotPublishPolicy.shouldPublish(now: 101.55, lastPublishedAt: 100.55, lastPublishedFirewallVerified: 100.55,
+                                                  firewallVerified: 100.55, changed: false, routesMode: true, sessionChecked: 101.5,
+                                                  lastPublishedSessionChecked: 100.0),
+              "Routes-mode delayed a completed 1.5s probe after an out-of-phase 5s PF audit publish")
+    try check(!SnapshotPublishPolicy.shouldPublish(now: 100.85, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
+                                                   firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 100.8,
+                                                   lastPublishedSessionChecked: 100.0),
+              "Routes-mode failed to throttle a forced-probe burst shorter than 1.3s")
     try check(SnapshotPublishPolicy.shouldPublish(now: 101.85, lastPublishedAt: 100.8, lastPublishedFirewallVerified: 100.0,
-                                                  firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 101.8,
+                                                  firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 100.7,
                                                   lastPublishedSessionChecked: 99.6),
               "Routes-mode did not publish a fresh probe immediately when previously published sessionChecked reached 2.2s")
     try check(!SnapshotPublishPolicy.shouldPublish(now: 101.85, lastPublishedAt: 100.8, lastPublishedFirewallVerified: 100.0,

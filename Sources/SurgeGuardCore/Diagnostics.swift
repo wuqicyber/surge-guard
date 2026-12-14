@@ -107,9 +107,14 @@ public enum SnapshotPublishPolicy {
             return true
         }
         if routesMode, let checked = sessionChecked, now >= checked {
-            let hasNewProbe = lastPublishedSessionChecked.map { checked > $0 } ?? (now - checked < 0.5)
-            if elapsed >= 1.3 && hasNewProbe { return true }
-            if hasNewProbe, let publishedChecked = lastPublishedSessionChecked, now - publishedChecked >= 2.2 { return true }
+            if let publishedChecked = lastPublishedSessionChecked {
+                if checked > publishedChecked,
+                   checked - publishedChecked >= 1.3 || now - publishedChecked >= 2.2 {
+                    return true
+                }
+                return elapsed >= 2.2
+            }
+            if elapsed >= 1.3 && now - checked < 0.5 { return true }
             return elapsed >= 2.2
         }
         return elapsed >= 4.0
