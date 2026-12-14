@@ -1,0 +1,16 @@
+Sources/SurgeGuardCore/Diagnostics.swift
+  h_debc74f7d1c6f4 110-117
+Tests/SurgeGuardTests/ProtectionTests.swift
+  h_debc74f7d1c6f4 367-374,376
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "8d6acd268b17b40a8163b3592610a95a5278b325",
+  "prompts": {},
+  "humans": {
+    "h_debc74f7d1c6f4": {
+      "author": "wuqicyber <62527188+wuqicyber@users.noreply.github.com>"
+    }
+  }
+}
