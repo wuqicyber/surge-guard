@@ -2945,37 +2945,50 @@ A new login cycle and visual menu inspection were not performed.
 ## 2026-12-13 — Intermittent local Surge CLI probe failures
 
 The installed Guard logged 129 local-controller failures between 17:11:48
-and 17:21:53 HST while the same Surge process remained running. The median
-duration of those failed Guard queries was about 297 ms. Both status and
-rule-explanation reads were affected. The logs identify the failed local
-control query, with insufficient detail to identify which part of the local
-handshake failed. Guard's first failed read invalidated the route result and
-caused repeated block/allow transitions.
+and 17:21:53 HST while the same Surge process remained running. Both status and
+rule-explanation reads failed in ~88–300 ms with `"Surge isn't running on the
+local machine. Use --remote to specify a remote target."` Disassembly of Surge
+and `surge-cli`, combined with unified logs and XNU socket testing, showed why:
+Surge validates the local peer on accept, writes its controller credentials,
+and closes `internal-controller.sock` immediately (~2 ms); when CPU/scheduler
+contention (observed load ~10.8) preempts a concurrently spawned `surge-cli` for
+more than ~2–3 ms between `connect()` and `getsockopt(LOCAL_PEERTOKEN)` /
+`LOCAL_PEERPID`, XNU returns `ENOTCONN` (`errno 57`) and `surge-cli` aborts.
+In the daemon, a single transient refresh failure immediately cleared the
+cached `session` and triggered synchronous PF `block`/state-clear followed by
+`allow` ~1 s later, compounding main-thread stalls (`delivery_delay_ms` up to
+~5.6 s).
 
-The route probe now retries the CLI's specific local-controller error once
-within the original per-command timeout. A successful retry still goes through
-normal response and policy validation. The daemon's three-second expiry from
-dispatch, generation checks, and fail-closed handling still apply.
+Fixes applied:
+
+- `Probe.routeQuery` retries the CLI's local-controller unavailability error up
+  to two additional attempts (three total attempts) strictly within the original
+  two-second per-command budget.
+- Extracted `RouteSessionCache` so a transient refresh failure retains an
+  already-verified, ready, configuration-matching `SessionObservation` only
+  until its original three-second dispatch expiry without extending `checkedAt`.
+  Non-ready/mismatched probe results, expiry at `>= 3 s`, readiness/tunnel/PID
+  losses, and policy changes still fail closed immediately.
 
 Performed:
 
-- With Guard manually unlocked, 168 individual CLI reads succeeded at
-  concurrency levels of one, two, and four. The installed console-user helper
-  returned matching routes in 24 read-only calls. Another 24 direct console-user
-  checks through the patched probe returned ready results. These checks did not
-  reproduce the original local-controller error.
-- The regression fixture recovered from an injected first failure, verified
-  the remaining time passed to the retry, and rejected persistent, expired and
-  unrelated failures.
-- `scripts/check.sh` passed, including the warnings-as-errors release build,
-  command timeout and pipe regressions, and CLI validation.
+- Read-only CLI/helper diagnostics on the recovered host, macOS unified-log
+  inspection, and binary/XNU `LOCAL_PEERTOKEN` close-race verification.
+- Regression fixtures in `Tests/SurgeGuardTests/ProtectionTests.swift` verify
+  2nd- and 3rd-attempt recovery within the original 2 s budget, bounded stop on
+  persistent/expired/unrelated errors, retention of a valid session across
+  transient failures strictly up to `checkedAt + 3 s`, immediate block on
+  expiry or non-ready mode/routes, and stale-generation rejection.
+- `scripts/check.sh` passed after the final edit, including
+  `swift run surge-guard-tests`, `-warnings-as-errors` release builds, CLI/JSON
+  checks, shell checks, and `git diff --check`.
 
-Not performed: deployment, re-enabling Guard, reproducing the live failure
-with protection enabled, or live PF enforcement acceptance.
+Not performed: deploying and re-running live high-load acceptance tests of the
+updated Guard daemon binary against `Surge` under PF enforcement.
 
 ## 2026-12-13 — Stepped CLI retries, dirty-page reduction, PF stall handling and combined SwiftBar install
 
-Follow-up fixes on top of `a0e76d1` and `0e18a76`:
+Follow-up fixes on top of `a0e76d1` and `847d9a1`:
 
 - Extended `Probe.surgeCLIQuery` to at most two stepped retries (`25 ms`, `50 ms`)
   within the original command timeout and shared it across route probes, egress
