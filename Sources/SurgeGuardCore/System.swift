@@ -210,18 +210,26 @@ public enum Probe {
                                        try Command.run(surgeCLI, $0, timeout: $1)
                                    }) throws -> String {
         let timeout: TimeInterval = 2
+        let maxAttempts = 3
         let deadline = now() + timeout
         let invocation = ([surgeCLI] + arguments).joined(separator: " ")
-        let first = try run(arguments, timeout)
-        let remaining = deadline - now()
         let unavailable = "Surge isn't running on the local machine."
-        let diagnostic = first.combined.trimmingCharacters(in: .whitespacesAndNewlines)
-        // The CLI also emits this message when it cannot connect to a running Surge.
-        if first.status != 0, remaining > 0,
-           diagnostic == unavailable || diagnostic == unavailable + " Use --remote to specify a remote target." {
-            return try run(arguments, remaining).checkedOutput(invocation)
+        var latest: CommandResult?
+        for attempt in 1...maxAttempts {
+            let budget = attempt == 1 ? timeout : deadline - now()
+            if attempt > 1, budget <= 0 { break }
+            let result = try run(arguments, budget)
+            latest = result
+            let diagnostic = result.combined.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Surge closes internal-controller.sock immediately after sending credentials; under load surge-cli can hit ENOTCONN.
+            let transientLocalFailure = result.status != 0 &&
+                (diagnostic == unavailable || diagnostic == unavailable + " Use --remote to specify a remote target.")
+            if !transientLocalFailure || attempt == maxAttempts || deadline - now() <= 0 {
+                return try result.checkedOutput(invocation)
+            }
         }
-        return try first.checkedOutput(invocation)
+        if let latest { return try latest.checkedOutput(invocation) }
+        throw GuardError("\(invocation) timed out after \(timeout)s")
     }
 
     public static func privilegedSession(configuration: Configuration, helperPath: String = Paths.binary) throws -> SessionObservation {

@@ -240,6 +240,13 @@ public struct SessionObservation: Codable {
     public var routes: [RouteResult]
     public var ready: Bool { mode == "rule" && enhancedMode && !routes.isEmpty && routes.allSatisfy(\.ready) }
 
+    public func matches(_ configuration: Configuration) -> Bool {
+        routes.count == configuration.routeChecks.count && zip(routes, configuration.routeChecks).allSatisfy {
+            $0.url == $1.url && $0.expectedGroup == $1.requiredGroup &&
+                (!$0.ready || ($0.actualGroup == $1.requiredGroup && $1.allowsFinalPolicy($0.finalPolicy)))
+        }
+    }
+
     public static func collect(configuration: Configuration, query: ([String]) throws -> String) throws -> SessionObservation {
         try configuration.validate()
         let arguments = [["--raw", "status"]] + configuration.routeChecks.map { ["--raw", "rule", "explain", $0.url] }
@@ -264,5 +271,107 @@ public struct SessionObservation: Codable {
             routes.append(try RouteResult.evaluate(Data(response.utf8), check: check))
         }
         return SessionObservation(policyFingerprint: try configuration.fingerprint(), mode: mode, enhancedMode: enhanced, routes: routes)
+    }
+}
+
+/// Tracks route-probe freshness while retaining a verified ready session only up to its original 3s deadline.
+package struct RouteSessionCache {
+    package private(set) var session: SessionObservation?
+    package private(set) var checkedAt: Double = 0
+    package private(set) var nextProbe: Double = 0
+    package private(set) var failure = "rule_probe_pending"
+    package private(set) var inFlight = 0
+    package private(set) var lastDispatched: Double = 0
+    package private(set) var latestAcceptedDispatch: Double = 0
+    package private(set) var lastTimedOut = false
+    package private(set) var generation = 0
+
+    package init() {}
+
+    package mutating func bumpGeneration() {
+        generation += 1
+        latestAcceptedDispatch = 0
+    }
+
+    package mutating func invalidate(reason: String = "rule_probe_pending") {
+        bumpGeneration()
+        session = nil
+        checkedAt = 0
+        nextProbe = 0
+        lastDispatched = 0
+        lastTimedOut = false
+        failure = reason
+    }
+
+    package mutating func beginProbe(now: Double, force: Bool) -> Int? {
+        if force {
+            bumpGeneration()
+            nextProbe = 0
+        }
+        let canOverlap = inFlight == 1 && !lastTimedOut && now >= lastDispatched + 1.2 &&
+            (force || (session != nil && now >= nextProbe))
+        guard (inFlight == 0 && now >= nextProbe) || canOverlap else { return nil }
+        inFlight += 1
+        lastDispatched = now
+        nextProbe = now + 1
+        return generation
+    }
+
+    package func hasFreshValidSession(configuration: Configuration, now: Double) -> Bool {
+        guard let session,
+              session.ready,
+              session.matches(configuration),
+              checkedAt.isFinite, checkedAt >= 0,
+              now >= checkedAt, now - checkedAt < 3 else {
+            return false
+        }
+        return true
+    }
+
+    package mutating func finishProbe(started: Double,
+                                      delivered: Double,
+                                      generation requestedGeneration: Int,
+                                      configuration: Configuration,
+                                      result: Result<SessionObservation, Error>) -> Bool {
+        inFlight -= 1
+        guard generation == requestedGeneration, started >= latestAcceptedDispatch else { return false }
+        latestAcceptedDispatch = started
+        switch result {
+        case .success(let observation):
+            lastTimedOut = false
+            checkedAt = started
+            let bound = observation.matches(configuration)
+            session = bound ? observation : nil
+            failure = bound ? "" : "rule_probe_configuration_changed"
+        case .failure(let error):
+            let message = String(describing: error)
+            let timedOut = message.contains("timed out")
+            lastTimedOut = timedOut
+            nextProbe = timedOut ? max(nextProbe, delivered + 0.5) : min(nextProbe, delivered + 0.35)
+            failure = "rule_probe_failed: \(message)"
+            if !hasFreshValidSession(configuration: configuration, now: delivered) {
+                session = nil
+                checkedAt = 0
+            }
+        }
+        return true
+    }
+
+    package mutating func evaluate(configuration: Configuration, now: Double) -> [String] {
+        guard let current = session,
+              checkedAt.isFinite, checkedAt >= 0,
+              now >= checkedAt, now - checkedAt < 3 else {
+            if session != nil {
+                session = nil
+                checkedAt = 0
+            }
+            return [failure.isEmpty ? "rule_probe_expired" : failure]
+        }
+        var reasons: [String] = []
+        if current.mode != "rule" { reasons.append("outbound_mode_is_\(current.mode)") }
+        if !current.enhancedMode { reasons.append("enhanced_mode_disabled") }
+        for route in current.routes where !route.ready { reasons.append("\(route.reason): \(route.url)") }
+        if current.routes.count != configuration.routeChecks.count { reasons.append("incomplete_route_results") }
+        return reasons
     }
 }

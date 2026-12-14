@@ -29,15 +29,7 @@ final class Daemon {
     var firewallVerified: Double = 0
     var policyCache = ConfigurationCache()
     var configuration: Configuration?
-    var session: SessionObservation?
-    var sessionChecked: Double = 0
-    var nextSessionProbe: Double = 0
-    var sessionFailure = "rule_probe_pending"
-    var inFlightProbes = 0
-    var lastProbeDispatched: Double = 0
-    var latestAcceptedProbeDispatch: Double = 0
-    var lastProbeTimedOut = false
-    var generation = 0
+    var sessionCache = RouteSessionCache()
     var nextPublish: Double = 0
     var lastProbeError = ""
     var lastSessionProbeDetails: [String: Any] = [:]
@@ -114,31 +106,17 @@ final class Daemon {
     }
 
     func bumpGeneration() {
-        generation += 1
-        latestAcceptedProbeDispatch = 0
+        sessionCache.bumpGeneration()
     }
 
     func invalidateSession() {
-        bumpGeneration()
-        session = nil
-        sessionChecked = 0
-        nextSessionProbe = 0
-        lastProbeDispatched = 0
-        lastProbeTimedOut = false
-        sessionFailure = "rule_probe_pending"
+        sessionCache.invalidate()
     }
 
     func updateSession(_ config: Configuration, force: Bool) {
         let now = SystemClock.seconds
         // Refresh immediately without discarding a still-fresh result; real losses invalidate separately.
-        if force { bumpGeneration(); nextSessionProbe = 0 }
-        let canOverlap = inFlightProbes == 1 && !lastProbeTimedOut && now >= lastProbeDispatched + 1.2 &&
-            (force || (session != nil && now >= nextSessionProbe))
-        guard (inFlightProbes == 0 && now >= nextSessionProbe) || canOverlap else { return }
-        inFlightProbes += 1
-        lastProbeDispatched = now
-        nextSessionProbe = now + 1
-        let requestedGeneration = generation
+        guard let requestedGeneration = sessionCache.beginProbe(now: now, force: force) else { return }
         let started = now
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let queryStarted = SystemClock.seconds
@@ -146,40 +124,22 @@ final class Daemon {
             let completed = SystemClock.seconds
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.inFlightProbes -= 1
                 let delivered = SystemClock.seconds
+                let accepted = self.sessionCache.finishProbe(started: started, delivered: delivered,
+                                                             generation: requestedGeneration, configuration: config, result: result)
                 self.lastSessionProbeDetails = ["dispatched_uptime": started, "query_started_uptime": queryStarted,
                                                "query_completed_uptime": completed, "delivered_uptime": delivered,
                                                "dispatch_delay_ms": max(0, (queryStarted - started) * 1000),
                                                "query_duration_ms": max(0, (completed - queryStarted) * 1000),
                                                "delivery_delay_ms": max(0, (delivered - completed) * 1000),
-                                               "generation_matched": self.generation == requestedGeneration]
-                guard self.generation == requestedGeneration, started >= self.latestAcceptedProbeDispatch else { return }
-                self.latestAcceptedProbeDispatch = started
-                self.sessionChecked = started
-                switch result {
-                case .success(let observation):
-                    self.lastProbeTimedOut = false
-                    let bound = observation.routes.count == config.routeChecks.count && zip(observation.routes, config.routeChecks).allSatisfy {
-                        $0.url == $1.url && $0.expectedGroup == $1.requiredGroup &&
-                            (!$0.ready || ($0.actualGroup == $1.requiredGroup && $1.allowsFinalPolicy($0.finalPolicy)))
-                    }
-                    self.session = bound ? observation : nil
-                    self.sessionFailure = bound ? "" : "rule_probe_configuration_changed"
-                case .failure(let error):
-                    let message = String(describing: error)
-                    let timedOut = message.contains("timed out")
-                    self.lastProbeTimedOut = timedOut
-                    self.nextSessionProbe = timedOut ? max(self.nextSessionProbe, delivered + 0.5) : min(self.nextSessionProbe, delivered + 0.35)
-                    self.session = nil
-                    self.sessionFailure = "rule_probe_failed: \(message)"
-                }
-                if self.session == nil && self.sessionFailure != self.lastProbeError {
-                    EventLog.write("rule_probe_failed", level: "warning", message: self.sessionFailure,
+                                               "generation_matched": self.sessionCache.generation == requestedGeneration]
+                guard accepted else { return }
+                if self.sessionCache.session == nil && self.sessionCache.failure != self.lastProbeError {
+                    EventLog.write("rule_probe_failed", level: "warning", message: self.sessionCache.failure,
                                    details: ["duration_ms": String(Int((SystemClock.seconds - started) * 1000)), "run_id": self.runID])
                 }
-                self.lastProbeError = self.session == nil ? self.sessionFailure : ""
-                if let session = self.session, let routes = try? JSON.encode(session.routes), routes != self.lastRoutes {
+                self.lastProbeError = self.sessionCache.session == nil ? self.sessionCache.failure : ""
+                if let session = self.sessionCache.session, let routes = try? JSON.encode(session.routes), routes != self.lastRoutes {
                     EventLog.write("route_decision_changed", message: "Surge rule decision updated",
                                    details: ["routes": (try? JSONSerialization.jsonObject(with: Data(routes.utf8))) ?? [],
                                              "outbound_mode": session.mode, "run_id": self.runID])
@@ -438,8 +398,7 @@ final class Daemon {
                 reasons.append("configuration_invalid: \(error)")
                 config = nil
                 configuration = nil
-                bumpGeneration()
-                session = nil
+                invalidateSession()
             }
             let localFailure = localTCPFailures.joined(separator: "; ")
             if localFailure != lastLocalTCPFailure {
@@ -466,17 +425,10 @@ final class Daemon {
                     }
                 } catch { reasons.append("persistent_tcp_not_ready: \(error)") }
             }
-            if config?.mode == "routes" {
-                if observation?.ready == true, let config { updateSession(config, force: forceFirewallAudit) }
-                else { bumpGeneration(); session = nil; sessionChecked = 0 }
-                if SystemClock.seconds - sessionChecked >= 3 || session == nil {
-                    reasons.append(sessionFailure.isEmpty ? "rule_probe_expired" : sessionFailure)
-                } else if let session {
-                    if session.mode != "rule" { reasons.append("outbound_mode_is_\(session.mode)") }
-                    if !session.enhancedMode { reasons.append("enhanced_mode_disabled") }
-                    for route in session.routes where !route.ready { reasons.append("\(route.reason): \(route.url)") }
-                    if session.routes.count != config?.routeChecks.count { reasons.append("incomplete_route_results") }
-                }
+            if let config, config.mode == "routes" {
+                if observation?.ready == true { updateSession(config, force: forceFirewallAudit) }
+                else { invalidateSession() }
+                reasons.append(contentsOf: sessionCache.evaluate(configuration: config, now: SystemClock.seconds))
             }
             if !allowed, reasons.isEmpty, observation?.ready == true, config != nil {
                 firewall.recordBlockedTraffic(phase: "before_allow")
@@ -486,7 +438,9 @@ final class Daemon {
                     reasons.append(contentsOf: observation?.reasons ?? [])
                     if let loss = try watchSurgeConnection(), !reasons.contains(loss) { reasons.append(loss) }
                 } catch { reasons.append("readiness_probe_failed: \(error)") }
-                if config?.mode == "routes", session == nil || SystemClock.seconds - sessionChecked >= 3 { reasons.append("rule_probe_expired") }
+                if let config, config.mode == "routes" {
+                    reasons.append(contentsOf: sessionCache.evaluate(configuration: config, now: SystemClock.seconds))
+                }
                 if config?.usesPersistentTCP == true {
                     do {
                         guard let group = egressGroup, let pid = trustedSurgePID,
@@ -511,12 +465,12 @@ final class Daemon {
             let reason = ready ? "allowed" : reasons.joined(separator: "; ")
             if reason != lastReason || vifLockdown != lastPublishedVIFLockdown || SystemClock.seconds >= nextPublish {
                 let snapshot = GuardSnapshot(runId: runID, firewallVerifiedUptime: firewallVerified, allowed: allowed,
-                                             configurationMode: config?.mode ?? "invalid", readiness: observation, session: session, reasons: reasons,
+                                             configurationMode: config?.mode ?? "invalid", readiness: observation, session: sessionCache.session, reasons: reasons,
                                              enforcement: config?.enforcement ?? "surge_readiness_gate",
                                              lanTcpEnabled: config?.allowsLANTCP, lanTcpBindings: firewall.lanTCPBindings,
                                              systemUpdateId: systemUpdate?.id, usbTcpBindings: firewall.usbTCPBindings,
                                              localTcpErrors: localTCPFailures.isEmpty ? nil : localTCPFailures,
-                                             sessionCheckedUptime: session == nil ? nil : sessionChecked,
+                                             sessionCheckedUptime: sessionCache.session == nil ? nil : sessionCache.checkedAt,
                                              awdlTcpBindings: firewall.awdlTCPBindings,
                                              vifLockdown: vifLockdown)
                 try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644)
@@ -528,9 +482,9 @@ final class Daemon {
                                               "allow_lan_tcp": config?.allowsLANTCP ?? false]
                 if config?.mode == "routes" {
                     var probe = lastSessionProbeDetails
-                    probe["in_flight"] = inFlightProbes > 0
-                    probe["in_flight_count"] = inFlightProbes
-                    if session != nil { probe["cached_result_age_ms"] = max(0, (SystemClock.seconds - sessionChecked) * 1000) }
+                    probe["in_flight"] = sessionCache.inFlight > 0
+                    probe["in_flight_count"] = sessionCache.inFlight
+                    if sessionCache.session != nil { probe["cached_result_age_ms"] = max(0, (SystemClock.seconds - sessionCache.checkedAt) * 1000) }
                     details["rule_probe"] = probe
                 }
                 if !ready, let detected = surgeExitDetectedAt {
@@ -538,7 +492,7 @@ final class Daemon {
                     details["block_verified_uptime"] = firewallVerified
                     details["exit_event_to_block_verified_ms"] = max(0, (firewallVerified - detected) * 1000)
                 }
-                if let session, let encoded = try? JSON.encode(session.routes) {
+                if let session = sessionCache.session, let encoded = try? JSON.encode(session.routes) {
                     details["routes"] = try? JSONSerialization.jsonObject(with: Data(encoded.utf8))
                 }
                 EventLog.write("gate_changed", level: ready ? "info" : "warning", message: reason, details: details)

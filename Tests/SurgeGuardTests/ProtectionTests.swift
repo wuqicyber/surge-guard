@@ -197,6 +197,8 @@ func protectionTests() throws {
 
     let unavailable = try Command.run("/bin/sh", ["-c", "printf '%s\\n' \"$1\" >&2; exit 1", "fixture",
                                                      "Surge isn't running on the local machine. Use --remote to specify a remote target."])
+    let bareUnavailable = try Command.run("/bin/sh", ["-c", "printf '%s\\n' \"$1\" >&2; exit 1", "fixture",
+                                                         "Surge isn't running on the local machine."])
     let otherFailure = try Command.run("/bin/sh", ["-c", "printf '%s\\n' 'Invalid controller response' >&2; exit 1"])
     let freshResponse = try Command.run("/usr/bin/printf", ["%s", status])
     let statusArguments = ["--raw", "status"]
@@ -206,12 +208,22 @@ func protectionTests() throws {
         try check(arguments == statusArguments, "A retry changed the route probe command")
         budgets.append(timeout)
         clock += 0.25
-        return budgets.count == 1 ? unavailable : freshResponse
+        return budgets.count <= 2 ? unavailable : freshResponse
     }
-    try check(recoveredStatus == status && budgets == [2, 1.75],
-              "Transient local controller failure did not recover within the original command budget")
+    try check(recoveredStatus == status && budgets == [2, 1.75, 1.5],
+              "Transient local controller failures did not recover within the original bounded retries")
 
-    for (response, elapsed, expectedCalls) in [(unavailable, 0.25, 2), (unavailable, 2, 1), (otherFailure, 0.25, 1)] {
+    clock = 100.0
+    budgets = []
+    let bareRecovered = try Probe.routeQuery(statusArguments, now: { clock }) { _, timeout in
+        budgets.append(timeout)
+        clock += 0.25
+        return budgets.count == 1 ? bareUnavailable : freshResponse
+    }
+    try check(bareRecovered == status && budgets == [2, 1.75],
+              "Bare local controller unavailability message did not retry within budget")
+
+    for (response, elapsed, expectedCalls) in [(unavailable, 0.25, 3), (unavailable, 1.0, 2), (unavailable, 2.0, 1), (otherFailure, 0.25, 1)] {
         clock = 100
         var attempts = 0
         try rejects {
@@ -223,7 +235,83 @@ func protectionTests() throws {
         }
         try check(attempts == expectedCalls, "A persistent, expired or unrelated CLI failure was retried outside its bounds")
     }
-    print("PASS: local Surge controller retry uses only the original query budget and returns fresh CLI output or fails closed")
+    print("PASS: local Surge controller retry uses bounded attempts within the original query budget and fails closed")
+
+    var cache = RouteSessionCache()
+    try check(cache.evaluate(configuration: configuration, now: 100) == ["rule_probe_pending"],
+              "Cold route session cache did not start fail-closed")
+    let firstGeneration = cache.beginProbe(now: 100.0, force: false)
+    try check(firstGeneration != nil && cache.inFlight == 1, "Initial route probe was not dispatched")
+    try check(cache.finishProbe(started: 100.0, delivered: 100.1, generation: firstGeneration!,
+                                configuration: configuration, result: .success(observation)),
+              "Current-generation initial route probe was rejected")
+    try check(cache.evaluate(configuration: configuration, now: 100.1).isEmpty && cache.checkedAt == 100.0,
+              "Verified ready route session was not accepted")
+
+    let secondGeneration = cache.beginProbe(now: 101.0, force: false)
+    try check(secondGeneration == firstGeneration, "Routine refresh unexpectedly bumped probe generation")
+    try check(cache.finishProbe(started: 101.0, delivered: 101.3, generation: secondGeneration!,
+                                configuration: configuration, result: .failure(GuardError("transient local failure"))),
+              "Current-generation failure was dropped")
+    try check(cache.session != nil && cache.checkedAt == 100.0 &&
+              abs(cache.nextProbe - 101.65) < 1e-9 && cache.failure == "rule_probe_failed: transient local failure",
+              "Transient refresh failure discarded or extended the original three-second session budget")
+    try check(cache.evaluate(configuration: configuration, now: 102.999).isEmpty,
+              "Still-fresh verified session blocked prematurely during transient retry window")
+    try check(cache.evaluate(configuration: configuration, now: 103.0) == ["rule_probe_failed: transient local failure"] &&
+              cache.session == nil,
+              "Retained route session exceeded its original three-second expiry or lost its failure reason")
+
+    let coldFailureGen = cache.beginProbe(now: 103.0, force: false)
+    try check(coldFailureGen != nil && cache.finishProbe(started: 103.0, delivered: 105.1, generation: coldFailureGen!,
+                                                         configuration: configuration,
+                                                         result: .failure(GuardError("surge-cli timed out after 2.0s"))),
+              "Post-expiry timeout probe was not processed")
+    try check(cache.session == nil && cache.checkedAt == 0 && cache.lastTimedOut && cache.nextProbe >= 105.6,
+              "Cold probe timeout failed to clear session or apply timeout backoff")
+
+    let recoveryGen = cache.beginProbe(now: 105.6, force: false)!
+    _ = cache.finishProbe(started: 105.6, delivered: 105.7, generation: recoveryGen,
+                          configuration: configuration, result: .success(observation))
+    let transientGen = cache.beginProbe(now: 106.6, force: false)!
+    _ = cache.finishProbe(started: 106.6, delivered: 106.8, generation: transientGen,
+                          configuration: configuration, result: .failure(GuardError("temporary socket error")))
+    try check(cache.session != nil && cache.checkedAt == 105.6, "Recovery failed to re-establish original expiry tracking")
+    var directSession = observation
+    directSession.mode = "direct"
+    let mismatchGen = cache.beginProbe(now: 107.15, force: false)!
+    _ = cache.finishProbe(started: 107.15, delivered: 107.2, generation: mismatchGen,
+                          configuration: configuration, result: .success(directSession))
+    try check(cache.evaluate(configuration: configuration, now: 107.2) == ["outbound_mode_is_direct"],
+              "Non-ready Surge mode observation did not block immediately")
+    let failedAfterBlockedGen = cache.beginProbe(now: 108.2, force: false)!
+    _ = cache.finishProbe(started: 108.2, delivered: 108.4, generation: failedAfterBlockedGen,
+                          configuration: configuration, result: .failure(GuardError("controller error")))
+    try check(cache.session == nil && cache.checkedAt == 0,
+              "Non-ready route session was wrongly retained across a subsequent probe failure")
+
+    let resetGen = cache.beginProbe(now: 109.0, force: false)!
+    _ = cache.finishProbe(started: 109.0, delivered: 109.1, generation: resetGen,
+                          configuration: configuration, result: .success(observation))
+    let inFlightBeforeForce = cache.beginProbe(now: 110.0, force: false)!
+    let forceGen = cache.beginProbe(now: 111.2, force: true)!
+    try check(forceGen > inFlightBeforeForce && cache.session != nil && cache.checkedAt == 109.0,
+              "Forced network-audit probe failed to advance generation or extended original session freshness")
+    try check(!cache.finishProbe(started: 110.0, delivered: 111.3, generation: inFlightBeforeForce,
+                                 configuration: configuration, result: .success(observation)),
+              "Obsolete generation probe completion was accepted after forced reset")
+    _ = cache.finishProbe(started: 111.2, delivered: 111.3, generation: forceGen,
+                          configuration: configuration, result: .failure(GuardError("still busy")))
+    try check(cache.session != nil && cache.checkedAt == 109.0,
+              "Transient forced-probe failure erased a still-valid session before its 3s deadline")
+    _ = cache.finishProbe(started: 112.0, delivered: 112.1, generation: cache.beginProbe(now: 112.0, force: false)!,
+                          configuration: configuration, result: .failure(GuardError("expired failure")))
+    try check(cache.session == nil && cache.checkedAt == 0,
+              "Failure delivered at or after the original 3s expiry retained a stale session")
+    cache.invalidate()
+    try check(cache.session == nil && cache.checkedAt == 0 && cache.failure == "rule_probe_pending",
+              "Explicit session invalidation did not clear cached route evidence")
+    print("PASS: RouteSessionCache absorbs transient refresh failures within 3s without extending expiry and fails closed otherwise")
 
     var snapshot = GuardSnapshot(runId: "fixture", firewallVerifiedUptime: SystemClock.seconds, allowed: false,
                                  configurationMode: "routes", readiness: nil, session: observation, reasons: [],
