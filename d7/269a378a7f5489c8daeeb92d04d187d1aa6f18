@@ -1,0 +1,40 @@
+Sources/SurgeGate/GateService.swift
+  h_debc74f7d1c6f4 34,48,62,101-109,163-164,167,170,183,186,191,214,266,268-270,293-298,305,335,339,460-463,475-477,479,485,496,545-546,590-591,596-597,604-606,615,618-620,623-640,644,647,652-682,697,705-708,717,724-725
+Sources/SurgeGuard/CLI.swift
+  h_debc74f7d1c6f4 135-141,233-252
+Sources/SurgeGuard/SwiftBar.swift
+  h_debc74f7d1c6f4 13-17,126
+Sources/SurgeGuard/main.swift
+  h_debc74f7d1c6f4 43,61,96,98,184,189-190,221,327-332,378,396,403-408,413,425,441,449,466,468,472,505,527,532,540-541,612-614,621-622,629,636
+Sources/SurgeGuardCore/Diagnostics.swift
+  h_debc74f7d1c6f4 99-100,104-106,110-112,126-133,301-530
+Sources/SurgeGuardCore/Firewall.swift
+  h_debc74f7d1c6f4 102-127,130-132,338-340,451-454
+Sources/SurgeGuardCore/GateConfiguration.swift
+  h_debc74f7d1c6f4 124-180,234
+Sources/SurgeGuardCore/GateUpdate.swift
+  h_debc74f7d1c6f4 64-136
+Sources/SurgeGuardCore/LogReader.swift
+  h_debc74f7d1c6f4 105-106,180-186
+Sources/SurgeGuardCore/Policy.swift
+  h_debc74f7d1c6f4 70-71
+Sources/SurgeGuardCore/System.swift
+  h_debc74f7d1c6f4 13-18,70-85,103-109,242,343-354,360-366
+Sources/SurgeGuardCore/USBTCP.swift
+  h_debc74f7d1c6f4 36,40-41
+Tests/SurgeGuardTests/ProtectionTests.swift
+  h_debc74f7d1c6f4 267-286,350-352,354-402,439-592
+Tests/SurgeGuardTests/main.swift
+  h_debc74f7d1c6f4 697-698,702-711
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "d7269a378a7f5489c8daeeb92d04d187d1aa6f18",
+  "prompts": {},
+  "humans": {
+    "h_debc74f7d1c6f4": {
+      "author": "wuqicyber <62527188+wuqicyber@users.noreply.github.com>"
+    }
+  }
+}
