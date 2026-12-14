@@ -209,7 +209,7 @@ public struct StatusReport: Codable {
             if service.status == 113 && service.combined.contains("Could not find service") { return nil }
             throw GuardError("launchctl status \(service.status): \(service.combined.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
-        let lines = service.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let lines = try topLevelLaunchctlLines(from: service.output)
         let states = lines.filter { $0.hasPrefix("state = ") }
         guard states.count == 1, states[0].count > "state = ".count else { throw GuardError("Service has no unique state") }
         guard states[0] == "state = running" else { return nil }
@@ -218,6 +218,40 @@ public struct StatusReport: Codable {
             throw GuardError("Running service has no unique valid PID")
         }
         return pid
+    }
+
+    private static func topLevelLaunchctlLines(from output: String) throws -> [String] {
+        let rawLines = output.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard let first = rawLines.first else { return [] }
+        let hasOuterBlock = first.hasSuffix(" = {") && !first.hasPrefix("=")
+        var depth = 0
+        var closedOuter = false
+        var topLevel: [String] = []
+        for (index, line) in rawLines.enumerated() {
+            if closedOuter { throw GuardError("Unexpected trailing launchctl output") }
+            if hasOuterBlock && index == 0 {
+                depth = 1
+                continue
+            }
+            if line == "}" {
+                guard depth > 0 else { throw GuardError("Unexpected closing brace in launchctl output") }
+                depth -= 1
+                if hasOuterBlock && depth == 0 { closedOuter = true }
+                continue
+            }
+            if depth == (hasOuterBlock ? 1 : 0) {
+                topLevel.append(line)
+            }
+            if line.hasSuffix(" = {") || line.hasSuffix(" => {") || line == "{" {
+                depth += 1
+            }
+        }
+        guard depth == 0, !hasOuterBlock || closedOuter else {
+            throw GuardError("Unclosed block in launchctl output")
+        }
+        return topLevel
     }
 
     private static func readUnlockMarker() throws -> String {
