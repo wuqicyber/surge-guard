@@ -10,6 +10,12 @@ public struct CommandResult {
     public let diagnostics: String
     public var combined: String { output + diagnostics }
 
+    public init(status: Int32, outputData: Data, diagnostics: String) {
+        self.status = status
+        self.outputData = outputData
+        self.diagnostics = diagnostics
+    }
+
     fileprivate func checkedOutput(_ invocation: String) throws -> String {
         guard status == 0 else { throw GuardError("\(invocation) failed: \(combined.trimmingCharacters(in: .whitespacesAndNewlines))") }
         return output
@@ -61,6 +67,22 @@ public final class StalledProcess: @unchecked Sendable {
     }
 }
 
+public struct CommandTimeoutError: Error, CustomStringConvertible {
+    public let invocation: String
+    public let timeout: TimeInterval
+    public let message: String?
+
+    public init(invocation: String, timeout: TimeInterval, message: String? = nil) {
+        self.invocation = invocation
+        self.timeout = timeout
+        self.message = message
+    }
+
+    public var description: String {
+        message ?? "\(invocation) timed out after \(timeout)s"
+    }
+}
+
 public struct CommandStallError: Error, CustomStringConvertible {
     public let invocation: String
     public let timeout: TimeInterval
@@ -78,6 +100,13 @@ public struct CommandStallError: Error, CustomStringConvertible {
 }
 
 public enum Command {
+    // Outside POSIX errno (<= 106), launchd error codes, and signal exits (128 + signal).
+    public static let timeoutExitStatus: Int32 = 200
+
+    public static func isTimeout(_ error: Error) -> Bool {
+        error is CommandTimeoutError || error is CommandStallError
+    }
+
     // Own the child group and keep its leader unreaped until cleanup, so its PID cannot be reused.
     public static func run(_ executable: String, _ arguments: [String],
                            input: String? = nil, timeout: TimeInterval = 2) throws -> CommandResult {
@@ -210,7 +239,7 @@ public enum Command {
                 if let stalled = cleanupChild() {
                     throw CommandStallError(invocation: invocation, timeout: timeout, process: stalled)
                 }
-                throw GuardError("\(invocation) timed out after \(timeout)s")
+                throw CommandTimeoutError(invocation: invocation, timeout: timeout)
             }
             if let exitedAt, now - exitedAt >= 1 { throw GuardError("\(invocation) output pipes did not close") }
             var descriptors = [pollfd(fd: eof[0] ? -1 : outFD, events: Int16(POLLIN), revents: 0),
@@ -311,13 +340,30 @@ public enum Probe {
         return try result.checkedOutput(invocation)
     }
 
+    public static func decodeSessionProbeTimeout(_ result: CommandResult, invocation: String) -> CommandTimeoutError? {
+        guard result.status == Command.timeoutExitStatus, result.outputData.isEmpty else { return nil }
+        guard let line = result.diagnostics
+            .split(separator: "\n")
+            .reversed()
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { $0.hasPrefix("surge-guard: ") }) else {
+            return nil
+        }
+        return CommandTimeoutError(invocation: invocation, timeout: 2, message: line)
+    }
+
     public static func privilegedSession(configuration: Configuration, helperPath: String = Paths.binary) throws -> SessionObservation {
         let uid = try consoleUID()
         try RootFiles.verify(helperPath)
         // Enter the user's bootstrap namespace, then drop UID/GID inside our
         // root-owned helper before executing any user-owned Surge code.
-        let response = try Command.checked("/bin/launchctl", ["asuser", String(uid), helperPath, "session-probe", String(uid)],
-                                           timeout: 3)
+        let arguments = ["asuser", String(uid), helperPath, "session-probe", String(uid)]
+        let invocation = (["/bin/launchctl"] + arguments).joined(separator: " ")
+        let result = try Command.run("/bin/launchctl", arguments, timeout: 3)
+        if let timeoutError = decodeSessionProbeTimeout(result, invocation: invocation) {
+            throw timeoutError
+        }
+        let response = try result.checkedOutput(invocation)
         guard uid == (try consoleUID()) else { throw GuardError("Console user changed during rule probe") }
         let observation = try JSON.decode(SessionObservation.self, from: Data(response.utf8))
         guard observation.policyFingerprint == (try configuration.fingerprint()) else {

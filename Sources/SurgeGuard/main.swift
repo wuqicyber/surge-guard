@@ -40,6 +40,7 @@ final class Daemon {
     var generation = 0
     var lastPublishedAt: Double?
     var lastPublishedFirewallVerified: Double?
+    var lastPublishedSessionChecked: Double?
     var lastPublishedMode = ""
     var lastProbeError = ""
     var lastSessionProbeDetails: [String: Any] = [:]
@@ -57,6 +58,7 @@ final class Daemon {
     var lastVIFLockdown: VIFLockdownStatus?
     var lastPublishedVIFLockdown: VIFLockdownStatus?
     var lastVIFLockdownProbeFailure = ""
+    var nextVIFLockdownAudit: Double = 0
     var stalledPF: StalledProcess?
     var pfStallStartedUptime: Double?
     var initialPreparationDone = false
@@ -91,7 +93,9 @@ final class Daemon {
         invalidateSession()
         lastPublishedAt = nil
         lastPublishedFirewallVerified = nil
+        lastPublishedSessionChecked = nil
         lastPublishedMode = ""
+        nextVIFLockdownAudit = 0
         try? FileManager.default.removeItem(atPath: Paths.snapshot)
         guard stalledPF?.pid != error.process.pid else { return }
         stalledPF = error.process
@@ -177,12 +181,13 @@ final class Daemon {
         let now = SystemClock.seconds
         // Refresh immediately without discarding a still-fresh result; real losses invalidate separately.
         if force { bumpGeneration(); nextSessionProbe = 0 }
-        let canOverlap = inFlightProbes == 1 && !lastProbeTimedOut && now >= lastProbeDispatched + 1.2 &&
+        let canOverlap = inFlightProbes == 1 && !lastProbeTimedOut && now >= lastProbeDispatched + 1.35 &&
             (force || (session != nil && now >= nextSessionProbe))
         guard (inFlightProbes == 0 && now >= nextSessionProbe) || canOverlap else { return }
         inFlightProbes += 1
         lastProbeDispatched = now
-        nextSessionProbe = now + 1
+        // Avoid integer-multiple phase slip against the 0.5 s timer when 5 s audits add jitter.
+        nextSessionProbe = now + 1.4
         let requestedGeneration = generation
         let started = now
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -213,7 +218,7 @@ final class Daemon {
                     self.sessionFailure = bound ? "" : "rule_probe_configuration_changed"
                 case .failure(let error):
                     let message = String(describing: error)
-                    let timedOut = message.contains("timed out")
+                    let timedOut = Command.isTimeout(error)
                     self.lastProbeTimedOut = timedOut
                     self.nextSessionProbe = timedOut ? max(self.nextSessionProbe, delivered + 0.5) : min(self.nextSessionProbe, delivered + 0.35)
                     self.session = nil
@@ -319,7 +324,12 @@ final class Daemon {
         providerExitSource = nil
     }
 
-    func probeVIFLockdown() -> VIFLockdownStatus? {
+    func probeVIFLockdown(force: Bool) -> VIFLockdownStatus? {
+        let now = SystemClock.seconds
+        guard force || nextVIFLockdownAudit == 0 || now >= nextVIFLockdownAudit else {
+            return lastVIFLockdownProbeFailure.isEmpty ? lastVIFLockdown : nil
+        }
+        nextVIFLockdownAudit = now + 5
         do {
             let status = try Probe.vifLockdownStatus()
             lastVIFLockdownProbeFailure = ""
@@ -365,7 +375,7 @@ final class Daemon {
                     firewallVerified = SystemClock.seconds
                 }
                 let publishNow = SystemClock.seconds
-                let vifLockdown = probeVIFLockdown()
+                let vifLockdown = probeVIFLockdown(force: forceFirewallAudit)
                 let maintenanceChanged = lastPublishedMode != "maintenance" || vifLockdown != lastPublishedVIFLockdown
                 if SnapshotPublishPolicy.shouldPublish(now: publishNow,
                                                        lastPublishedAt: lastPublishedAt,
@@ -383,17 +393,24 @@ final class Daemon {
                     lastPublishedVIFLockdown = vifLockdown
                     lastPublishedAt = SystemClock.seconds
                     lastPublishedFirewallVerified = firewallVerified
+                    lastPublishedSessionChecked = nil
                     lastPublishedMode = "maintenance"
                 }
                 return
             }
             let received = detectedAt ?? SystemClock.seconds
             var loss = try lossReason ?? watchSurgeConnection()
-            if loss == nil, try !surgeProcessTrusted() { loss = "surge_process_untrusted_or_ambiguous" }
+            var checkedTrustedProcess: Bool?
+            if loss == nil {
+                let trusted = try surgeProcessTrusted()
+                checkedTrustedProcess = trusted
+                if !trusted { loss = "surge_process_untrusted_or_ambiguous" }
+            }
             // Close before route/signature/configuration probes and PF integrity queries.
             if allowed, let loss {
                 let timing = try firewall.block()
                 allowed = false
+                checkedTrustedProcess = nil
                 firewallVerified = timing.statesClearedUptime
                 invalidateSession()
                 let snapshot = GuardSnapshot(runId: runID, firewallVerifiedUptime: firewallVerified, allowed: false,
@@ -405,6 +422,7 @@ final class Daemon {
                 try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644, sync: false)
                 lastPublishedAt = SystemClock.seconds
                 lastPublishedFirewallVerified = firewallVerified
+                lastPublishedSessionChecked = nil
                 lastPublishedVIFLockdown = nil
                 lastPublishedMode = configuration?.mode ?? "invalid"
                 EventLog.write("readiness_loss_blocked", level: "warning", message: loss,
@@ -420,6 +438,7 @@ final class Daemon {
             if firewall.addressHistoryNeedsCompaction {
                 let timing = try firewall.block()
                 allowed = false
+                checkedTrustedProcess = nil
                 firewallVerified = timing.statesClearedUptime
                 invalidateSession()
                 EventLog.write("address_history_compacted", message: "Blocked and cleared remembered local-address states before rolling the bounded checkpoint", details: ["run_id": runID])
@@ -427,6 +446,7 @@ final class Daemon {
             let now = SystemClock.seconds
             if forceFirewallAudit || now >= nextFirewallAudit {
                 nextFirewallAudit = now + 5
+                checkedTrustedProcess = nil
                 let auditMatches: Bool
                 do { auditMatches = try firewall.unchanged() }
                 catch let stall as CommandStallError { throw stall }
@@ -443,12 +463,13 @@ final class Daemon {
             }
             var observation: Readiness?
             var probeFailure: String?
-            do { observation = try Probe.readiness(trustedProcess: surgeProcessTrusted(), store: store, addresses: currentAddresses, kernelTrust: &kernelTrust) }
+            do { observation = try Probe.readiness(trustedProcess: try checkedTrustedProcess ?? surgeProcessTrusted(), store: store, addresses: currentAddresses, kernelTrust: &kernelTrust) }
             catch { observation = nil; probeFailure = String(describing: error) }
-            let vifLockdown = probeVIFLockdown()
+            let vifLockdown = probeVIFLockdown(force: forceFirewallAudit)
             var reasons = observation?.reasons ?? ["readiness_probe_failed: \(probeFailure ?? "unknown error")"]
             if let loss, !reasons.contains(loss) { reasons.append(loss) }
             var config: Configuration?
+            var configChanged = false
             var localBindingsChanged = false
             var localTCPFailures: [String] = []
             do {
@@ -481,10 +502,10 @@ final class Daemon {
                 localBindingsChanged = lanChanged || usbChanged || awdlChanged
                 if configuration != loadedConfig || lanChanged || usbChanged || awdlChanged {
                     if configuration != loadedConfig {
+                        configChanged = true
                         if allowed || localBindingsChanged { try firewall.block(); allowed = false; firewallVerified = SystemClock.seconds }
                         invalidateSession()
                     } else if !allowed {
-                        // Revoke only removed local states; an inventory error must not reset the public Surge tunnel.
                         try firewall.block(clearExistingStates: false)
                         firewallVerified = SystemClock.seconds
                     }
@@ -503,10 +524,12 @@ final class Daemon {
                 let usbRevoked = try firewall.setUSBTCP([])
                 let awdlRevoked = try firewall.setAWDLTCP([])
                 if lanRevoked || usbRevoked || awdlRevoked {
+                    localBindingsChanged = true
                     try firewall.block()
                     allowed = false
                     firewallVerified = SystemClock.seconds
                 }
+                if configuration != nil { configChanged = true }
                 reasons.append("configuration_invalid: \(error)")
                 config = nil
                 configuration = nil
@@ -514,7 +537,8 @@ final class Daemon {
                 session = nil
             }
             let localFailure = localTCPFailures.joined(separator: "; ")
-            if localFailure != lastLocalTCPFailure {
+            let localFailureChanged = localFailure != lastLocalTCPFailure
+            if localFailureChanged {
                 EventLog.write(localFailure.isEmpty ? "local_tcp_inventory_recovered" : "local_tcp_inventory_failed",
                                level: localFailure.isEmpty ? "info" : "warning",
                                message: localFailure.isEmpty ? "Local TCP interface inventory recovered" : localFailure,
@@ -585,27 +609,31 @@ final class Daemon {
             }
             let reason = ready ? "allowed" : reasons.joined(separator: "; ")
             let currentMode = config?.mode ?? "invalid"
-            let snapshotChanged = reason != lastReason || vifLockdown != lastPublishedVIFLockdown || currentMode != lastPublishedMode
+            let snapshotChanged = reason != lastReason || vifLockdown != lastPublishedVIFLockdown ||
+                currentMode != lastPublishedMode || configChanged || localBindingsChanged || localFailureChanged
+            let currentSessionChecked = session == nil ? nil : sessionChecked
             if SnapshotPublishPolicy.shouldPublish(now: SystemClock.seconds,
                                                    lastPublishedAt: lastPublishedAt,
                                                    lastPublishedFirewallVerified: lastPublishedFirewallVerified,
                                                    firewallVerified: firewallVerified,
                                                    changed: snapshotChanged,
                                                    routesMode: config?.mode == "routes",
-                                                   sessionChecked: session == nil ? nil : sessionChecked) {
+                                                   sessionChecked: currentSessionChecked,
+                                                   lastPublishedSessionChecked: lastPublishedSessionChecked) {
                 let snapshot = GuardSnapshot(runId: runID, firewallVerifiedUptime: firewallVerified, allowed: allowed,
                                              configurationMode: currentMode, readiness: observation, session: session, reasons: reasons,
                                              enforcement: config?.enforcement ?? "surge_readiness_gate",
                                              lanTcpEnabled: config?.allowsLANTCP, lanTcpBindings: firewall.lanTCPBindings,
                                              systemUpdateId: systemUpdate?.id, usbTcpBindings: firewall.usbTCPBindings,
                                              localTcpErrors: localTCPFailures.isEmpty ? nil : localTCPFailures,
-                                             sessionCheckedUptime: session == nil ? nil : sessionChecked,
+                                             sessionCheckedUptime: currentSessionChecked,
                                              awdlTcpBindings: firewall.awdlTCPBindings,
                                              vifLockdown: vifLockdown)
                 try RootFiles.write(try JSON.encode(snapshot), to: Paths.snapshot, mode: 0o644, sync: false)
                 lastPublishedVIFLockdown = vifLockdown
                 lastPublishedAt = SystemClock.seconds
                 lastPublishedFirewallVerified = firewallVerified
+                lastPublishedSessionChecked = currentSessionChecked
                 lastPublishedMode = currentMode
             }
             if reason != lastReason {
@@ -745,8 +773,6 @@ final class Daemon {
         }
         self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
-        // Network/process events are primary; a 0.5 s fallback covers
-        // missed readiness events, while PF integrity is audited every 5 s.
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.reconcile()
             self?.observeEgress()

@@ -102,6 +102,8 @@ public enum LogReader {
                       "surge_job_process_observed": "已观察到 launchd 启动的 Surge／启动器进程",
                       "surge_job_process_exited": "launchd 启动的 Surge／启动器进程已退出",
                       "surge_launch_superseded": "检测到已有 Surge 运行，转入身份修复",
+                      "surge_enhanced_mode_nudged": "主网络就绪后已请求开启 Surge 增强模式",
+                      "surge_enhanced_mode_nudge_failed": "主网络就绪后请求开启 Surge 增强模式失败",
                       "surge_quit_requested": "Gate 请求 Surge 正常退出", "surge_quit_result": "Surge 退出请求返回",
                       "surge_quit_deferred_for_vif_lockdown": "检测到 VIF 锁定，由 macOS 电源事件退出 Surge",
                       "surge_quit_vif_lockdown_prompt": "等待确认 Surge VIF 锁定退出提示",
@@ -175,8 +177,13 @@ public enum LogReader {
             }
         } else if event == "gate_waiting_network" {
             lines.append("  原因：macOS 尚未发布可用的 IPv4 主网络，可能仍在等待 DHCP 或联网认证检测")
-            lines.append("  影响：暂不启动 Surge，应用恢复暂停；主网络就绪不代表系统门禁已放行")
-            lines.append("  处理：主网络就绪后自动启动 Surge；持续等待时检查 Wi-Fi／以太网连接")
+            if details["surge_running"] as? Bool == true {
+                lines.append("  影响：Surge 已在专用组下启动，等待主网络就绪后连接增强模式，应用恢复暂停")
+                lines.append("  处理：主网络就绪后继续等待或请求开启增强模式；持续等待时检查 Wi-Fi／以太网连接")
+            } else {
+                lines.append("  影响：暂不启动 Surge，应用恢复暂停；主网络就绪不代表系统门禁已放行")
+                lines.append("  处理：主网络就绪后自动启动 Surge；持续等待时检查 Wi-Fi／以太网连接")
+            }
         } else if event == "gate_status_recovered" {
             lines.append(details["guard_state"] as? String == "allowed" ? "  状态：系统门禁读取已恢复，可以继续恢复应用" : "  状态：系统门禁读取已恢复，当前未放行，应用恢复仍暂停")
         } else if event == "gate_waiting" || (event == "gate_state" && ["blocked:", "stopped:", "unlocked:"].contains(where: { message.hasPrefix($0) })) {

@@ -694,14 +694,21 @@ do {
     try check(LogReader.format(egressLine).contains("未跟踪切换"), "Historical samples invented a verified firewall timeline")
     print("PASS: traffic evidence escalations survive dedup, priority/caps are explicit and mixed-state samples remain unassigned")
 
-    let pfZero = try PFBlockCounters.parse("surge-guard-block 0 0 0 0 0 0 0\n")
-    let pfCount = try PFBlockCounters.parse("other-label 0 0 0 0 0 0 0\nsurge-guard-block 10 3 300 1 100 2 200\n")
+    let pfZero = try PFBlockCounters.parse("surge-guard-block 0 0 0 0 0 0 0\nsurge-guard-block-in 0 0 0 0 0 0 0\n")
+    let pfCount = try PFBlockCounters.parse("other-label 0 0 0 0 0 0 0\nsurge-guard-block 10 2 200 0 0 2 200\nsurge-guard-block-in 5 1 100 1 100 0 0\n")
     try check(pfCount.packets == 3 && pfCount.bytes == 300 && pfCount.outPackets == 2 && pfCount.inPackets == 1 &&
               pfCount.delta(since: pfZero) == pfCount && pfCount.delta(since: pfCount) == pfZero,
               "Own PF label counters or directional deltas were misread")
-    for invalid in ["", "other-label 1 3 300 1 100 2 200", "surge-guard-block 10 3 300 1 100 2 200\nsurge-guard-block 10 3 300 1 100 2 200",
-                    "surge-guard-block 10 bad 300 1 100 2 200", "surge-guard-block 10 4 300 1 100 2 200",
-                    "surge-guard-block 10 3 300 1 100 2 200 0", "surge-guard-block 10 0 0 18446744073709551615 0 1 0"] {
+    for invalid in ["", "other-label 1 3 300 1 100 2 200",
+                    "surge-guard-block 10 2 200 0 0 2 200",
+                    "surge-guard-block-in 5 1 100 1 100 0 0",
+                    "surge-guard-block 10 3 300 1 100 2 200\nsurge-guard-block 10 3 300 1 100 2 200\nsurge-guard-block-in 0 0 0 0 0 0 0",
+                    "surge-guard-block 10 2 200 0 0 2 200\nsurge-guard-block-in 1 1 100 1 100 0 0\nsurge-guard-block-in 1 1 100 1 100 0 0",
+                    "surge-guard-block 10 18446744073709551615 0 0 0 18446744073709551615 0\nsurge-guard-block-in 1 1 0 1 0 0 0",
+                    "surge-guard-block 10 bad 300 1 100 2 200\nsurge-guard-block-in 0 0 0 0 0 0 0",
+                    "surge-guard-block 10 4 300 1 100 2 200\nsurge-guard-block-in 0 0 0 0 0 0 0",
+                    "surge-guard-block 10 3 300 1 100 2 200 0\nsurge-guard-block-in 0 0 0 0 0 0 0",
+                    "surge-guard-block 10 0 0 18446744073709551615 0 1 0\nsurge-guard-block-in 0 0 0 0 0 0 0"] {
         try rejects { _ = try PFBlockCounters.parse(invalid) }
     }
     try rejects { _ = try pfZero.delta(since: pfCount) }

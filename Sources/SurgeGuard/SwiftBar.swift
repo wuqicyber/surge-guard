@@ -10,8 +10,11 @@ enum SwiftBar {
     }
     static func render(sectionOnly: Bool) -> String {
         let status = StatusReport.read()
-        let installedHelp = (try? Command.checked(Paths.binary, ["--help"])) ?? ""
-        let modern = installedHelp.contains("restore-policy")
+        let snapshotHasOSUpdate = (status.firewallVerified || status.maintenanceVerified) &&
+            status.snapshot?.capabilities?.contains("os_update_v1") == true
+        let installedHelp = snapshotHasOSUpdate ? "" : ((try? Command.checked(Paths.binary, ["--help"])) ?? "")
+        let modern = snapshotHasOSUpdate || installedHelp.contains("restore-policy")
+        let supportsOSUpdate = snapshotHasOSUpdate || installedHelp.contains("os-update-begin")
         let maintenance = status.systemUpdate
         let state = ["allowed", "blocked"].contains(status.state) && !status.firewallVerified ? "unknown" : status.state
         let icon = maintenance != nil ? "🟠" : state == "allowed" ? "🟢" : state == "blocked" ? "🔴" : "🟠"
@@ -120,7 +123,7 @@ enum SwiftBar {
             lines.append("\(depth) \(title) | bash=\(parameter(executable)) " + parameters.enumerated().map { "param\($0.offset + 1)=\(parameter($0.element))" }.joined(separator: " ") + " terminal=true refresh=true")
         }
         lines.append("-----")
-        if installedHelp.contains("os-update-begin") {
+        if supportsOSUpdate {
             if maintenance != nil {
                 command("✅ 结束维护并恢复保护（更新已完成或取消）", ["os-update-end"], root: true)
                 if maintenance?.phase != .restoring && !status.maintenanceVerified {

@@ -31,12 +31,7 @@ func appIDs(_ config: GateConfiguration) throws -> [String] {
 var workspaceLaunches = Set<UUID>()
 let gateRunID = UUID()
 
-func pendingLaunchState() throws -> (request: GatePendingLaunch, disposition: GatePendingLaunch.Disposition)? {
-    var trust = SurgeProcessTrust()
-    return try pendingLaunchState(trust: &trust)
-}
-
-func pendingLaunchState(trust: inout SurgeProcessTrust) throws -> (request: GatePendingLaunch, disposition: GatePendingLaunch.Disposition)? {
+func pendingLaunchState(trust: inout SurgeProcessTrust, policyCache: inout ConfigurationCache) throws -> (request: GatePendingLaunch, disposition: GatePendingLaunch.Disposition)? {
     guard var request = try GatePendingLaunch.load() else { return nil }
     if workspaceLaunches.contains(request.id) { return (request, .inFlight) }
     if request.launchd == true {
@@ -50,7 +45,7 @@ func pendingLaunchState(trust: inout SurgeProcessTrust) throws -> (request: Gate
             try observeSurgeJob(request, child: child)
         }
         let child = try request.child.flatMap { try SurgeProcess.read(pid: $0.pid) }
-        let identity = surgeIdentity(trust: &trust)
+        let identity = surgeIdentity(trust: &trust, policyCache: &policyCache)
         let verified = identity.satisfiesPolicy && identity.pid == child?.pid ? child : nil
         if let verified { surgeExitObserver?.verifiedStartup(matching: verified) }
         let submissionRunning: Bool?
@@ -64,7 +59,7 @@ func pendingLaunchState(trust: inout SurgeProcessTrust) throws -> (request: Gate
     }
     let appRunning: Bool
     if request.app == "com.nssurge.surge-mac" {
-        let identity = surgeIdentity(trust: &trust)
+        let identity = surgeIdentity(trust: &trust, policyCache: &policyCache)
         appRunning = identity.satisfiesPolicy
     } else {
         appRunning = NSRunningApplication.runningApplications(withBundleIdentifier: request.app).contains(where: { !$0.isTerminated })
@@ -103,7 +98,15 @@ func pendingLaunchState(trust: inout SurgeProcessTrust) throws -> (request: Gate
 var surgeSubmission: (id: UUID, task: Process)?
 var surgeExitObserver: GateChildExitObserver?
 var surgeObservedChild: (id: UUID, child: SurgeProcess)?
-enum SurgeLaunchResult { case unchanged, launched, waitingForBlock, waitingForNetwork, waitingForVIFLockdownQuit, updatePaused }
+enum SurgeLaunchResult: Equatable {
+    case unchanged
+    case launched(SurgeProcess?, preNetwork: Bool)
+    case waitingForBlock
+    case waitingForSettle
+    case waitingForNetwork
+    case waitingForVIFLockdownQuit
+    case updatePaused
+}
 
 func observeSurgeJob(_ request: GatePendingLaunch, child: SurgeProcess) throws {
     if surgeObservedChild?.id == request.id, surgeObservedChild?.child == child { return }
@@ -157,13 +160,14 @@ func competingSurgePIDs(ignoringChild: SurgeProcess?) -> [Int32]? {
 
 func surgeIdentity() -> GateSurgeIdentity {
     var trust = SurgeProcessTrust()
-    return surgeIdentity(trust: &trust)
+    var policyCache = ConfigurationCache()
+    return surgeIdentity(trust: &trust, policyCache: &policyCache)
 }
 
-func surgeIdentity(trust: inout SurgeProcessTrust) -> GateSurgeIdentity {
+func surgeIdentity(trust: inout SurgeProcessTrust, policyCache: inout ConfigurationCache) -> GateSurgeIdentity {
     var result = GateSurgeIdentity()
     do {
-        let policy = try Configuration.load()
+        let policy = try policyCache.load()
         result.pid = try Probe.trustedSurgePID(using: &trust)
         guard let pid = result.pid else { result.reason = "Surge absent, untrusted or multiple instances"; return result }
         if policy.usesPersistentTCP {
@@ -176,15 +180,15 @@ func surgeIdentity(trust: inout SurgeProcessTrust) -> GateSurgeIdentity {
     return result
 }
 
-func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust, pendingLockdownQuit: inout SurgeProcess?) throws -> SurgeLaunchResult {
+func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust, policyCache: inout ConfigurationCache, pendingLockdownQuit: inout SurgeProcess?) throws -> SurgeLaunchResult {
     if try SystemUpdate.load() != nil { pendingLockdownQuit = nil; return .updatePaused }
     if try GateUpdate.load()?.paused == true { pendingLockdownQuit = nil; return .updatePaused }
-    let policy = try Configuration.load()
+    let policy = try policyCache.load()
     guard policy.usesPersistentTCP else {
         pendingLockdownQuit = nil
         if NSRunningApplication.runningApplications(withBundleIdentifier: "com.nssurge.surge-mac").contains(where: { !$0.isTerminated }) { return .unchanged }
         guard try Probe.startupNetworkReady() else { return .waitingForNetwork }
-        return try launch("com.nssurge.surge-mac") ? .launched : .unchanged
+        return try launch("com.nssurge.surge-mac") ? .launched(nil, preNetwork: false) : .unchanged
     }
     let group = try DedicatedEgress.group()
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.nssurge.surge-mac").filter { !$0.isTerminated }
@@ -207,7 +211,7 @@ func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust, pendingLoc
             guard let identity = try SurgeProcess.read(pid: app.processIdentifier) else { return false }
             return identity.needsStartupSettle(now: now)
         }) {
-            return .waitingForBlock
+            return .waitingForSettle
         }
         if try SystemUpdate.load() != nil || GateUpdate.load()?.paused == true { pendingLockdownQuit = nil; return .updatePaused }
         let vifLockdown = try? Probe.vifLockdownStatus()
@@ -259,9 +263,11 @@ func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust, pendingLoc
         appPIDs: NSRunningApplication.runningApplications(withBundleIdentifier: "com.nssurge.surge-mac").filter { !$0.isTerminated }.map(\.processIdentifier),
         signedCandidates: try signedSurgeCandidates()
     ) {
-        return .waitingForBlock
+        return .waitingForSettle
     }
-    guard try Probe.startupNetworkReady() else { return .waitingForNetwork }
+    // Start under _surge_guard even before PrimaryInterface exists so LaunchServices
+    // binds com.nssurge.surge-mac to the dedicated group ahead of macOS Login Items.
+    let networkReady = try Probe.startupNetworkReady()
     var request = GatePendingLaunch(app: "com.nssurge.surge-mac", observer: gateRunID)
     request.launchd = true
     let data = try PropertyListSerialization.data(fromPropertyList: GateLaunchJob.plist(request.id), format: .xml, options: 0)
@@ -284,15 +290,19 @@ func ensureSurge(quitTimeout: Double, trust: inout SurgeProcessTrust, pendingLoc
                     "submission_pid": task.processIdentifier, "submission_birth_time_available": request.submission != nil])
     let deadline = SystemClock.seconds + 10
     while SystemClock.seconds < deadline {
-        if let state = try pendingLaunchState(trust: &trust) {
-            if state.disposition == .settled { try state.request.complete(); return .launched }
+        if let state = try pendingLaunchState(trust: &trust, policyCache: &policyCache) {
+            if state.disposition == .settled {
+                let child = state.request.child
+                try state.request.complete()
+                return .launched(child, preNetwork: !networkReady)
+            }
             if state.disposition == .failed {
                 try state.request.complete()
                 if let competingPIDs = competingSurgePIDs(ignoringChild: state.request.child) {
                     event("surge_launch_superseded",
                           "Dedicated Surge launch exited because another Surge instance is already running; deferring to identity repair",
                           details: ["launch_id": state.request.id.uuidString, "competing_pids": competingPIDs])
-                    return .waitingForBlock
+                    return .waitingForSettle
                 }
                 let submissionStatus = task.isRunning ? "unavailable" : String(task.terminationStatus)
                 throw GuardError("Surge startup was not verified (launchctl submission client exit status: \(submissionStatus); launchd job/Surge exit status: unavailable)")
@@ -322,11 +332,11 @@ var gateStatusPublisher = GateStatusPublishTracker()
 var lastSavedSession: (apps: [String], pending: [String])?
 
 func publish(_ state: String, _ message: String, pending: [String], surge: GateSurgeIdentity? = nil, update: GateUpdate? = nil,
-             pendingLaunch: GatePendingLaunch? = nil, systemUpdateId: UUID? = nil, force: Bool = false) throws {
+             pendingLaunch: GatePendingLaunch? = nil, systemUpdateId: UUID? = nil) throws {
     let now = SystemClock.seconds
     let key = GateStatusPublishTracker.SemanticKey(state: state, message: message, pending: pending, surge: surge,
                                                    update: update, pendingLaunch: pendingLaunch, systemUpdateId: systemUpdateId)
-    guard force || gateStatusPublisher.shouldPublish(key, now: now) else { return }
+    guard gateStatusPublisher.shouldPublish(key, now: now) else { return }
     try UserPaths.write(try JSON.encode(GateStatus(state: state, message: message, pending: pending, surge: surge, update: update,
                                                  pendingLaunch: pendingLaunch, systemUpdateId: systemUpdateId)), to: UserPaths.status, sync: false)
     gateStatusPublisher.recordPublished(key, at: now)
@@ -447,7 +457,10 @@ func run() throws {
     let keepAlive = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
     defer { keepAlive.invalidate() }
     var pending = initial.targets(saved: saved.pending + saved.apps)
-    try UserPaths.write(try GateSession(apps: saved.apps, pending: pending).encoded(), to: UserPaths.session)
+    if pending != saved.pending {
+        try UserPaths.write(try GateSession(apps: saved.apps, pending: pending).encoded(), to: UserPaths.session)
+    }
+    lastSavedSession = (saved.apps, pending)
     var lastMessage = ""
     var lastGuardState: String?
     var lastSnapshot: Double = 0
@@ -459,13 +472,17 @@ func run() throws {
     var shutdownFailure: String?
     var lastMaintenanceID: UUID?
     var surgeTrust = SurgeProcessTrust()
+    var policyCache = ConfigurationCache()
+    var gateConfigCache = GateConfigurationCache()
+    var guardStatusCache = GuardStatusCache()
     var pendingLockdownQuit: SurgeProcess?
+    var earlyLaunch = GateEarlyLaunchTracker()
     event("gate_started", "Waiting for fresh verified system guard status")
     event("surge_exit_observation_scope", "One-shot launchd process exits are observed without exit codes/signals. Existing Surge processes without a pending job, NSWorkspace launches and exits after Gate stops are not covered.",
           details: ["launch_method": "launchd_once", "exit_status_available": false])
     while true {
         do {
-            let config = try GateConfiguration.load()
+            let config = try gateConfigCache.load()
             let update = try GateUpdate.load()
             if update != lastUpdate {
                 surgeRetry = GateRetry()
@@ -476,7 +493,7 @@ func run() throws {
                           details: ["request_id": update.id.uuidString])
                 }
             }
-            var launchState = try pendingLaunchState(trust: &surgeTrust)
+            var launchState = try pendingLaunchState(trust: &surgeTrust, policyCache: &policyCache)
             if let settled = launchState, settled.disposition == .settled || settled.disposition == .failed {
                 try settled.request.complete()
                 if settled.disposition == .failed {
@@ -525,6 +542,8 @@ func run() throws {
             }
             if let maintenance {
                 pendingLockdownQuit = nil
+                earlyLaunch.clear()
+                guardStatusCache.invalidate()
                 if maintenanceSettled, lastMaintenanceID != maintenance.id {
                     if maintenance.phase == .preparing { try saveSession(config, pending: pending, preserveSavedApps: true) }
                     event("system_update_paused", "System update maintenance suspends automatic launches and session checkpoints; Surge update preference is unchanged",
@@ -568,19 +587,23 @@ func run() throws {
             }
             if shutdownPhase.preservesSession {
                 pendingLockdownQuit = nil
+                earlyLaunch.clear()
+                guardStatusCache.invalidate()
                 try publish(shutdownFailure == nil ? "shutdown_requested" : "error",
                             shutdownFailure ?? "macOS request submitted, completion is not confirmed. If cancelled, retry ordered shutdown or restart Gate to resume recovery; snapshots remain paused", pending: pending)
             } else if update?.paused == true {
                 pendingLockdownQuit = nil
-                try publish("update_paused", update!.reason, pending: pending, surge: surgeIdentity(trust: &surgeTrust), update: update)
+                earlyLaunch.clear()
+                try publish("update_paused", update!.reason, pending: pending, surge: surgeIdentity(trust: &surgeTrust, policyCache: &policyCache), update: update)
                 if acknowledgedPause != update!.id {
                     event("update_paused", update!.reason)
                     acknowledgedPause = update!.id
                 }
             } else {
                 pending.removeAll { config.excludedApps.contains($0) }
-                var identity = surgeIdentity(trust: &surgeTrust)
-                var waitingForIdentity = false
+                var identity = surgeIdentity(trust: &surgeTrust, policyCache: &policyCache)
+                var waitingForIdentityBlock = false
+                var waitingForIdentitySettle = false
                 var waitingForNetwork = false
                 var waitingForVIFLockdownQuit = false
                 let needsSurge = identity.pid == nil || identity.reason == "surge_egress_identity_mismatch"
@@ -589,31 +612,74 @@ func run() throws {
                     surgeRetry.succeeded(at: SystemClock.seconds, launched: false)
                 }
                 if needsSurge, surgeRetry.canAttempt(at: SystemClock.seconds) {
+                    guardStatusCache.invalidate()
                     do {
                         let result = try ensureSurge(quitTimeout: config.quitTimeoutSeconds, trust: &surgeTrust,
-                                                     pendingLockdownQuit: &pendingLockdownQuit)
-                        waitingForIdentity = result == .waitingForBlock
+                                                     policyCache: &policyCache, pendingLockdownQuit: &pendingLockdownQuit)
+                        waitingForIdentityBlock = result == .waitingForBlock
+                        waitingForIdentitySettle = result == .waitingForSettle
                         waitingForNetwork = result == .waitingForNetwork
                         waitingForVIFLockdownQuit = result == .waitingForVIFLockdownQuit
-                        surgeRetry.succeeded(at: SystemClock.seconds, launched: result == .launched)
-                        if result == .launched {
-                            event("surge_launch_requested", "Surge identity/startup verified; still waiting for enhanced mode and policy")
-                        }
-                        if result == .launched || result == .waitingForBlock || result == .waitingForVIFLockdownQuit {
-                            identity = surgeIdentity(trust: &surgeTrust)
+                        if case .launched(let child, let preNetwork) = result {
+                            surgeRetry.succeeded(at: SystemClock.seconds, launched: true)
+                            identity = surgeIdentity(trust: &surgeTrust, policyCache: &policyCache)
+                            if preNetwork {
+                                waitingForNetwork = true
+                                if let tracked = child ?? identity.pid.flatMap({ try? SurgeProcess.read(pid: $0) }) {
+                                    earlyLaunch.trackPreNetworkLaunch(tracked)
+                                }
+                            } else {
+                                earlyLaunch.clear()
+                            }
+                            event("surge_launch_requested", "Surge identity/startup verified; still waiting for enhanced mode and policy",
+                                  details: ["pre_network_claim": preNetwork])
+                        } else {
+                            surgeRetry.succeeded(at: SystemClock.seconds, launched: false)
+                            if result == .waitingForBlock || result == .waitingForSettle || result == .waitingForVIFLockdownQuit {
+                                identity = surgeIdentity(trust: &surgeTrust, policyCache: &policyCache)
+                            }
                         }
                     } catch {
                         pendingLockdownQuit = nil
+                        earlyLaunch.clear()
                         surgeRetry.failed(String(describing: error), at: SystemClock.seconds)
                         event("surge_recovery_failed", "\(error). Retrying no earlier than 30 seconds")
-                        identity = surgeIdentity(trust: &surgeTrust)
+                        identity = surgeIdentity(trust: &surgeTrust, policyCache: &policyCache)
                     }
                 }
                 // A pause arriving during a bounded operation is acknowledged only after that operation settles.
                 if try SystemUpdate.load() != nil || GateUpdate.load()?.paused == true || GatePendingLaunch.load() != nil { continue }
-                // Identity checks can outlive a status snapshot; read authorization immediately before restoring apps.
-                var status = StatusReport.read()
-                if !waitingForNetwork, !waitingForVIFLockdownQuit, status.state == "allowed", status.firewallVerified, let target = pending.first, SystemClock.seconds >= nextLaunch {
+                var status = pending.isEmpty ? guardStatusCache.read() : StatusReport.read()
+                if earlyLaunch.target != nil {
+                    let currentSurge = identity.satisfiesPolicy ? identity.pid.flatMap { try? SurgeProcess.read(pid: $0) } : nil
+                    let networkReady = (try? Probe.startupNetworkReady()) ?? false
+                    let tunnelConnected = status.snapshot?.readiness.map { $0.surgeService && $0.connected && $0.vifUp } ?? false
+                    switch earlyLaunch.evaluate(currentSurge: currentSurge,
+                                                networkReady: networkReady,
+                                                guardAllowed: status.state == "allowed" && status.firewallVerified,
+                                                tunnelConnected: tunnelConnected,
+                                                now: SystemClock.seconds,
+                                                wallNow: Date().timeIntervalSince1970) {
+                    case .none:
+                        break
+                    case .waitForNetwork:
+                        waitingForNetwork = true
+                    case .nudgeEnhancedMode(let attempt):
+                        do {
+                            _ = try Probe.surgeCLIQuery(["feature", "set", "enhanced-mode", "on"], timeout: 2)
+                            event("surge_enhanced_mode_nudged",
+                                  "Requested Surge Enhanced Mode after primary IPv4 network became ready following pre-network startup",
+                                  details: ["attempt": attempt, "surge_pid": currentSurge?.pid ?? 0])
+                        } catch {
+                            event("surge_enhanced_mode_nudge_failed",
+                                  "Failed to request Surge Enhanced Mode after pre-network startup: \(error)",
+                                  level: "warning",
+                                  details: ["attempt": attempt, "surge_pid": currentSurge?.pid ?? 0])
+                        }
+                    }
+                }
+                let waitingForIdentity = waitingForIdentityBlock || waitingForIdentitySettle
+                if !waitingForIdentity, !waitingForNetwork, !waitingForVIFLockdownQuit, status.state == "allowed", status.firewallVerified, let target = pending.first, SystemClock.seconds >= nextLaunch {
                     switch Result(catching: { try launch(target) }) {
                     case .success(let requestedLaunch):
                         pending.removeFirst()
@@ -628,6 +694,7 @@ func run() throws {
                         pending.append(pending.removeFirst())
                         nextLaunch = SystemClock.seconds + 30
                     }
+                    guardStatusCache.invalidate()
                     status = StatusReport.read()
                 }
                 let state = surgeRetry.failure != nil ? "recovery_failed" : waitingForVIFLockdownQuit ? "waiting_vif_lockdown_quit" :
@@ -635,8 +702,10 @@ func run() throws {
                     status.state == "unknown" ? "unknown" : status.state == "allowed" ? (pending.isEmpty ? "ready" : "restoring") : "waiting"
                 let message = surgeRetry.failure.map { "\($0); next attempt in \(max(0, Int(ceil(surgeRetry.nextAttempt - SystemClock.seconds))))s" } ??
                     (waitingForVIFLockdownQuit ? "Surge VIF Lockdown quit prompt pending: click Keep Blocking and Quit (保持阻断并退出) or quit Surge manually so Gate can relaunch it under _surge_guard" :
-                        waitingForIdentity ? "Waiting for verified blocking before correcting Surge's egress identity" :
-                        waitingForNetwork ? "Waiting for macOS primary IPv4 network before starting Surge; DHCP or captive evaluation may still be in progress" :
+                        waitingForIdentityBlock ? "Waiting for verified blocking before correcting Surge's egress identity" :
+                        waitingForIdentitySettle ? "Waiting for newly started Surge to settle before verifying or correcting egress identity" :
+                        waitingForNetwork ? (identity.satisfiesPolicy ? "Surge is running under _surge_guard; waiting for macOS primary IPv4 network to finish DHCP or captive evaluation" :
+                            "Waiting for macOS primary IPv4 network before starting Surge; DHCP or captive evaluation may still be in progress") :
                         status.state == "allowed" ? "\(pending.count) application(s) pending" : "\(status.state): \(status.reason)")
                 try publish(state, message, pending: pending, surge: identity, update: update)
                 if waitingForVIFLockdownQuit {
@@ -645,13 +714,15 @@ func run() throws {
                 } else if message != lastMessage, surgeRetry.failure == nil {
                     let code: String
                     if waitingForNetwork { code = "gate_waiting_network" }
+                    else if waitingForIdentity { code = "gate_waiting" }
                     else if status.state == "unknown" { code = "gate_status_unavailable" }
                     else if lastGuardState == "unknown" { code = "gate_status_recovered" }
                     else if status.state != "allowed" { code = "gate_waiting" }
                     else { code = pending.isEmpty ? "gate_ready" : "gate_restore_progress" }
                     event(code, message, level: status.state == "unknown" ? "warning" : "info",
                           details: ["pending_count": pending.count, "guard_state": status.state,
-                                    "reason": status.reason, "previous_guard_state": lastGuardState ?? "initial"])
+                                    "reason": status.reason, "previous_guard_state": lastGuardState ?? "initial",
+                                    "surge_running": identity.satisfiesPolicy])
                     lastMessage = message
                     lastGuardState = status.state
                 }

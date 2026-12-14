@@ -33,10 +33,12 @@ public enum USBTCP {
             guard IORegistryEntryGetChildIterator(device, kIOServicePlane, &children) == KERN_SUCCESS else {
                 throw GuardError("Cannot enumerate Apple USB NCM network interfaces")
             }
+            guard children != 0 else { continue }
             defer { IOObjectRelease(children) }
             while case let child = IOIteratorNext(children), child != 0 {
                 defer { IOObjectRelease(child) }
-                guard IOObjectConformsTo(child, "IOEthernetInterface") != 0 else { continue }
+                guard IOObjectConformsTo(child, "IOEthernetInterface") != 0,
+                      IOObjectConformsTo(child, "AppleUSBHostNCMRestrictedEthernetInterface") == 0 else { continue }
                 guard let name = IORegistryEntryCreateCFProperty(child, "BSD Name" as CFString, nil, 0)?.takeRetainedValue() as? String,
                       name.hasPrefix("en"), validInterface(name) else { throw GuardError("Invalid Apple USB NCM interface name") }
                 names.insert(name)

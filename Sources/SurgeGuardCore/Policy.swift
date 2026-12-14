@@ -67,7 +67,8 @@ public enum Policy {
     """
 
     public static let blocked = linkLocalExceptions + """
-    block drop quick on ! lo0 all ! tagged SG_LINK label "surge-guard-block"
+    block return out quick on ! lo0 all ! tagged SG_LINK label "surge-guard-block"
+    block drop in quick on ! lo0 all ! tagged SG_LINK label "surge-guard-block-in"
 
     """
 

@@ -99,18 +99,37 @@ public struct PFBlockCounters: Codable, Equatable {
 
     public static func parse(_ output: String) throws -> PFBlockCounters {
         // macOS pfctl -s labels: label, evaluations, total packets/bytes, in packets/bytes, out packets/bytes.
-        let rows = output.split(separator: "\n").map { $0.split(whereSeparator: { $0.isWhitespace }) }
-            .filter { $0.first == "surge-guard-block" }
-        guard rows.count == 1, rows[0].count == 8 else { throw GuardError("Missing or ambiguous PF block counters") }
-        let numbers = rows[0].dropFirst().compactMap { UInt64($0) }
-        guard numbers.count == 7 else { throw GuardError("Malformed PF block counters") }
-        let packets = numbers[3].addingReportingOverflow(numbers[5])
-        let bytes = numbers[4].addingReportingOverflow(numbers[6])
-        guard !packets.overflow, !bytes.overflow, packets.partialValue == numbers[1], bytes.partialValue == numbers[2] else {
+        func parseRow(_ row: [Substring]) throws -> PFBlockCounters {
+            guard row.count == 8 else { throw GuardError("Missing or ambiguous PF block counters") }
+            let numbers = row.dropFirst().compactMap { UInt64($0) }
+            guard numbers.count == 7 else { throw GuardError("Malformed PF block counters") }
+            let packets = numbers[3].addingReportingOverflow(numbers[5])
+            let bytes = numbers[4].addingReportingOverflow(numbers[6])
+            guard !packets.overflow, !bytes.overflow, packets.partialValue == numbers[1], bytes.partialValue == numbers[2] else {
+                throw GuardError("Inconsistent PF block counters")
+            }
+            return PFBlockCounters(packets: numbers[1], bytes: numbers[2], inPackets: numbers[3], inBytes: numbers[4],
+                                   outPackets: numbers[5], outBytes: numbers[6])
+        }
+        let allRows = output.split(separator: "\n").map { $0.split(whereSeparator: { $0.isWhitespace }) }
+        let outRows = allRows.filter { $0.first == "surge-guard-block" }
+        let inRows = allRows.filter { $0.first == "surge-guard-block-in" }
+        guard outRows.count == 1, inRows.count == 1 else { throw GuardError("Missing or ambiguous PF block counters") }
+        let primary = try parseRow(outRows[0])
+        let inbound = try parseRow(inRows[0])
+        let packets = primary.packets.addingReportingOverflow(inbound.packets)
+        let bytes = primary.bytes.addingReportingOverflow(inbound.bytes)
+        let inPackets = primary.inPackets.addingReportingOverflow(inbound.inPackets)
+        let inBytes = primary.inBytes.addingReportingOverflow(inbound.inBytes)
+        let outPackets = primary.outPackets.addingReportingOverflow(inbound.outPackets)
+        let outBytes = primary.outBytes.addingReportingOverflow(inbound.outBytes)
+        guard !packets.overflow, !bytes.overflow, !inPackets.overflow, !inBytes.overflow,
+              !outPackets.overflow, !outBytes.overflow else {
             throw GuardError("Inconsistent PF block counters")
         }
-        return PFBlockCounters(packets: numbers[1], bytes: numbers[2], inPackets: numbers[3], inBytes: numbers[4],
-                               outPackets: numbers[5], outBytes: numbers[6])
+        return PFBlockCounters(packets: packets.partialValue, bytes: bytes.partialValue,
+                               inPackets: inPackets.partialValue, inBytes: inBytes.partialValue,
+                               outPackets: outPackets.partialValue, outBytes: outBytes.partialValue)
     }
 
     public func delta(since previous: PFBlockCounters?) throws -> PFBlockCounters {
@@ -316,7 +335,9 @@ public final class Firewall {
         // -R excludes tables; the default optimizer can otherwise silently omit rules needing generated tables.
         try Command.checked("/sbin/pfctl", ["-R", "-o", "none", "-f", "-"], input: Policy.restoredDefaultFilters, timeout: 5)
         try requireAttachment()
-        guard try readRules().contains("label \"surge-guard-block\"") else {
+        let restoredRules = try readRules()
+        guard restoredRules.contains("label \"surge-guard-block\""),
+              restoredRules.contains("label \"surge-guard-block-in\"") else {
             throw GuardError("Restored attachment lacks verified blocking rules; disk configuration not changed")
         }
         try RootFiles.verify(Paths.pfConfig)
@@ -427,7 +448,10 @@ public final class Firewall {
         revision += 1
         try ensureEnabled()
         let actual = try readRules()
-        guard actual.contains("surge-guard-block") else { throw GuardError("Block rule did not load") }
+        guard actual.contains("label \"surge-guard-block\""),
+              actual.contains("label \"surge-guard-block-in\"") else {
+            throw GuardError("Block rule did not load")
+        }
         try verifyLANTCP(actual)
         try verifyUSBTCP(actual)
         try verifyAWDLTCP(actual)

@@ -96,16 +96,20 @@ public enum SnapshotPublishPolicy {
                                      firewallVerified: Double,
                                      changed: Bool,
                                      routesMode: Bool,
-                                     sessionChecked: Double?) -> Bool {
+                                     sessionChecked: Double?,
+                                     lastPublishedSessionChecked: Double? = nil) -> Bool {
         if changed || lastPublishedAt == nil { return true }
         let elapsed = now - lastPublishedAt!
         if elapsed < 0 { return true }
-        if firewallVerified > (lastPublishedFirewallVerified ?? -Double.infinity),
-           now - (lastPublishedFirewallVerified ?? 0) >= 4.5 {
+        if let lastPF = lastPublishedFirewallVerified,
+           firewallVerified > lastPF,
+           now - lastPF >= 4.5 {
             return true
         }
         if routesMode, let checked = sessionChecked, now >= checked {
-            if elapsed >= 1.8 && now - checked < 0.5 { return true }
+            let hasNewProbe = lastPublishedSessionChecked.map { checked > $0 } ?? (now - checked < 0.5)
+            if elapsed >= 1.3 && hasNewProbe { return true }
+            if hasNewProbe, let publishedChecked = lastPublishedSessionChecked, now - publishedChecked >= 2.2 { return true }
             return elapsed >= 2.2
         }
         return elapsed >= 4.0
@@ -118,6 +122,14 @@ public struct StatusReport: Codable {
     public var snapshot: GuardSnapshot?
     public var reason: String
     public var systemUpdate: SystemUpdate?
+
+    public init(state: String, daemonRunning: Bool, snapshot: GuardSnapshot?, reason: String, systemUpdate: SystemUpdate? = nil) {
+        self.state = state
+        self.daemonRunning = daemonRunning
+        self.snapshot = snapshot
+        self.reason = reason
+        self.systemUpdate = systemUpdate
+    }
 
     public var firewallVerified: Bool {
         daemonRunning && ["allowed", "blocked"].contains(state) && snapshot?.fresh() == true &&
@@ -283,6 +295,236 @@ public struct StatusReport: Codable {
         let data = try Data(contentsOf: URL(fileURLWithPath: Paths.unlockMarker))
         let object = try JSONSerialization.jsonObject(with: data) as? [String: String]
         return object?["boot_id"] ?? ""
+    }
+}
+
+/// Steady-state status cache pinned to the verified daemon `(pid, birthTime)` for `serviceTTL`; falls back to full verification on exit, expiry, or maintenance.
+public struct GuardStatusCache {
+    public struct FileStamp: Equatable {
+        public let dev: dev_t
+        public let ino: ino_t
+        public let size: off_t
+        public let mtimeSec: Int
+        public let mtimeNsec: Int
+
+        public init(dev: dev_t, ino: ino_t, size: off_t, mtimeSec: Int, mtimeNsec: Int) {
+            self.dev = dev
+            self.ino = ino
+            self.size = size
+            self.mtimeSec = mtimeSec
+            self.mtimeNsec = mtimeNsec
+        }
+    }
+
+    public let serviceTTL: Double
+    private var verifiedService: (process: SurgeProcess, verifiedAt: Double)?
+    private var snapshotStamp: FileStamp?
+    private var cachedSnapshot: GuardSnapshot?
+
+    public init(serviceTTL: Double = 5) {
+        self.serviceTTL = serviceTTL
+    }
+
+    public mutating func invalidate() {
+        verifiedService = nil
+        snapshotStamp = nil
+        cachedSnapshot = nil
+    }
+
+    public mutating func read(now: () -> Double = { SystemClock.seconds },
+                              bootID: () -> String = { SystemClock.bootID },
+                              readFull: () -> StatusReport = { StatusReport.read() },
+                              loadSystemUpdate: () throws -> SystemUpdate? = { try SystemUpdate.load() },
+                              readProcess: (pid_t) throws -> SurgeProcess? = { try SurgeProcess.read(pid: $0) },
+                              verifyFiles: () throws -> Void = {
+                                  try RootFiles.verify(Paths.publicState, directory: true)
+                                  try RootFiles.verify(Paths.snapshot)
+                              },
+                              statSnapshot: () -> FileStamp? = { Self.readFileStamp(at: Paths.snapshot) },
+                              decodeSnapshot: () throws -> GuardSnapshot = {
+                                  try JSON.decode(GuardSnapshot.self, from: Data(contentsOf: URL(fileURLWithPath: Paths.snapshot)))
+                              }) -> StatusReport {
+        let currentNow = now()
+        let currentBoot = bootID()
+        if let service = verifiedService,
+           currentNow >= service.verifiedAt,
+           currentNow - service.verifiedAt < serviceTTL {
+            let noMaintenance: Bool
+            do { noMaintenance = try loadSystemUpdate() == nil }
+            catch { noMaintenance = false }
+            if noMaintenance,
+               (try? readProcess(service.process.pid)) == service.process,
+               (try? verifyFiles()) != nil {
+                let stamp = statSnapshot()
+                let snapshot: GuardSnapshot?
+                if let stamp, stamp == snapshotStamp, let cachedSnapshot {
+                    snapshot = cachedSnapshot
+                } else if let decoded = try? decodeSnapshot() {
+                    if let stamp, stamp == statSnapshot() {
+                        snapshotStamp = stamp
+                        cachedSnapshot = decoded
+                    } else {
+                        snapshotStamp = nil
+                        cachedSnapshot = nil
+                    }
+                    snapshot = decoded
+                } else {
+                    snapshot = nil
+                }
+                if let snapshot,
+                   snapshot.pid == service.process.pid,
+                   snapshot.enforcement != "os_update_maintenance",
+                   snapshot.fresh(boot: currentBoot, now: currentNow) {
+                    return StatusReport(state: snapshot.allowed ? "allowed" : "blocked",
+                                        daemonRunning: true,
+                                        snapshot: snapshot,
+                                        reason: snapshot.reasons.joined(separator: "; "))
+                }
+            }
+            invalidate()
+        }
+        let preStamp = statSnapshot()
+        let report = readFull()
+        let postNow = now()
+        if report.systemUpdate == nil,
+           report.daemonRunning,
+           ["allowed", "blocked"].contains(report.state),
+           let snapshot = report.snapshot,
+           snapshot.enforcement != "os_update_maintenance",
+           snapshot.fresh(boot: currentBoot, now: postNow),
+           let process = try? readProcess(snapshot.pid) {
+            verifiedService = (process, postNow)
+            let postStamp = statSnapshot()
+            if let preStamp, preStamp == postStamp {
+                snapshotStamp = postStamp
+                cachedSnapshot = snapshot
+            } else {
+                snapshotStamp = nil
+                cachedSnapshot = nil
+            }
+        } else {
+            invalidate()
+        }
+        return report
+    }
+
+    public static func readFileStamp(at path: String) -> FileStamp? {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return FileStamp(dev: info.st_dev, ino: info.st_ino, size: info.st_size,
+                         mtimeSec: info.st_mtimespec.tv_sec, mtimeNsec: info.st_mtimespec.tv_nsec)
+    }
+}
+
+public struct DoctorAdvisory: Codable, Equatable {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
+public enum DoctorAdvisories {
+    private static let maxInspectBytes = 262_144
+    private static let maxDirectoryEntries = 256
+
+    public static func inspect(homeDirectory: String, expectedUID: uid_t? = nil) -> [DoctorAdvisory] {
+        let preferences = normalizeDirectory(homeDirectory) + "/Library/Preferences"
+        return inspect(surgePreferencesPath: preferences + "/com.nssurge.surge-mac.plist",
+                       swiftBarPreferencesPath: preferences + "/com.ameba.SwiftBar.plist",
+                       homeDirectory: homeDirectory,
+                       expectedUID: expectedUID)
+    }
+
+    public static func inspect(surgePreferencesPath: String,
+                               swiftBarPreferencesPath: String,
+                               homeDirectory: String,
+                               expectedUID: uid_t? = nil) -> [DoctorAdvisory] {
+        var advisories: [DoctorAdvisory] = []
+        if let surgePrefs = readPropertyList(at: surgePreferencesPath, expectedUID: expectedUID),
+           (surgePrefs["SUAutomaticallyUpdate"] as? Bool) == true {
+            advisories.append(DoctorAdvisory(
+                code: "surge_auto_update_enabled",
+                message: "Surge SUAutomaticallyUpdate is enabled; silent Sparkle updates can relaunch Surge outside _surge_guard while Gate is active. Disable automatic install and run surge-gate update-pause before updating Surge."
+            ))
+        }
+        if let swiftBarPrefs = readPropertyList(at: swiftBarPreferencesPath, expectedUID: expectedUID),
+           let rawDirectory = swiftBarPrefs["PluginDirectory"] as? String,
+           !rawDirectory.isEmpty {
+            let pluginDirectory = normalizeDirectory(expandTilde(rawDirectory, homeDirectory: normalizeDirectory(homeDirectory)))
+            if let duplicate = duplicateSwiftBarPlugins(in: pluginDirectory, expectedUID: expectedUID) {
+                advisories.append(DoctorAdvisory(
+                    code: "duplicate_swiftbar_plugin",
+                    message: "SwiftBar plugin directory contains both standalone \(duplicate.standalone) and combined \(duplicate.combined) calling surge-guard-menu; remove or move the standalone plugin to avoid duplicate menu bars and redundant polling."
+                ))
+            }
+        }
+        return advisories
+    }
+
+    private static func normalizeDirectory(_ path: String) -> String {
+        var normalized = path
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    private static func expandTilde(_ path: String, homeDirectory: String) -> String {
+        if path == "~" { return homeDirectory }
+        if path.hasPrefix("~/") { return homeDirectory + String(path.dropFirst()) }
+        return path
+    }
+
+    private static func readRegularFile(at path: String, expectedUID: uid_t?) -> Data? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              expectedUID.map({ info.st_uid == $0 }) ?? true,
+              info.st_size >= 0, info.st_size <= Int64(maxInspectBytes) else { return nil }
+        guard let data = try? handle.read(upToCount: maxInspectBytes + 1), data.count <= maxInspectBytes else { return nil }
+        return data
+    }
+
+    private static func readPropertyList(at path: String, expectedUID: uid_t?) -> [String: Any]? {
+        guard let data = readRegularFile(at: path, expectedUID: expectedUID),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return nil
+        }
+        return plist
+    }
+
+    private static func duplicateSwiftBarPlugins(in directory: String, expectedUID: uid_t?) -> (standalone: String, combined: String)? {
+        var dirInfo = stat()
+        guard lstat(directory, &dirInfo) == 0, dirInfo.st_mode & S_IFMT == S_IFDIR,
+              expectedUID.map({ dirInfo.st_uid == $0 }) ?? true else { return nil }
+        let standaloneName = "surge-guard.5s.sh"
+        let standalonePath = directory + "/" + standaloneName
+        var standaloneInfo = stat()
+        guard lstat(standalonePath, &standaloneInfo) == 0,
+              standaloneInfo.st_mode & S_IFMT == S_IFREG,
+              standaloneInfo.st_mode & 0o111 != 0,
+              expectedUID.map({ standaloneInfo.st_uid == $0 }) ?? true else { return nil }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return nil }
+        for name in entries.sorted().prefix(maxDirectoryEntries) {
+            guard name != standaloneName, !name.hasPrefix(".") else { continue }
+            let candidate = directory + "/" + name
+            var info = stat()
+            guard lstat(candidate, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG,
+                  info.st_mode & 0o111 != 0,
+                  expectedUID.map({ info.st_uid == $0 }) ?? true else { continue }
+            guard let data = readRegularFile(at: candidate, expectedUID: expectedUID),
+                  let text = String(data: data, encoding: .utf8),
+                  text.contains("surge-guard-menu") else { continue }
+            return (standalonePath, candidate)
+        }
+        return nil
     }
 }
 

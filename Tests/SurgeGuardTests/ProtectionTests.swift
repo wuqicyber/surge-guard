@@ -264,6 +264,26 @@ func protectionTests() throws {
     try check(!SnapshotPublishPolicy.shouldPublish(now: 101.0, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
                                                    firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 100.95),
               "Routes-mode unchanged 1s tick published prematurely")
+    try check(!SnapshotPublishPolicy.shouldPublish(now: 101.50, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
+                                                   firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 100.0,
+                                                   lastPublishedSessionChecked: 100.0),
+              "Routes-mode published stale sessionChecked before the 1.5s probe finished")
+    try check(SnapshotPublishPolicy.shouldPublish(now: 101.55, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
+                                                  firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 101.5,
+                                                  lastPublishedSessionChecked: 100.0),
+              "Routes-mode steady publish missed the fresh 1.5s probe")
+    try check(SnapshotPublishPolicy.shouldPublish(now: 102.05, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
+                                                  firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 101.5,
+                                                  lastPublishedSessionChecked: 100.0),
+              "Routes-mode steady publish skipped a slow completed probe")
+    try check(SnapshotPublishPolicy.shouldPublish(now: 101.85, lastPublishedAt: 100.8, lastPublishedFirewallVerified: 100.0,
+                                                  firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 101.8,
+                                                  lastPublishedSessionChecked: 99.6),
+              "Routes-mode did not publish a fresh probe immediately when previously published sessionChecked reached 2.2s")
+    try check(!SnapshotPublishPolicy.shouldPublish(now: 101.85, lastPublishedAt: 100.8, lastPublishedFirewallVerified: 100.0,
+                                                   firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 99.6,
+                                                   lastPublishedSessionChecked: 99.6),
+              "Routes-mode churned disk by republishing an unchanged sessionChecked before the 2.2s heartbeat")
     try check(SnapshotPublishPolicy.shouldPublish(now: 102.05, lastPublishedAt: 100.05, lastPublishedFirewallVerified: 100.0,
                                                   firewallVerified: 100.0, changed: false, routesMode: true, sessionChecked: 102.0),
               "Routes-mode steady publish missed the fresh-probe 2s window")
@@ -327,9 +347,59 @@ func protectionTests() throws {
     print("PASS: menu route evidence expires at three seconds and retains uncertainty for legacy or invalid timing")
 
     try check(Policy.blocked.contains("from (self) port 68 to any port 67 user root tag SG_LINK no state") &&
-              !Policy.blocked.contains("port 53"), "DHCP renewal widened into an ordinary-user or DNS exception")
+              Policy.blocked.contains("block return out quick on ! lo0 all ! tagged SG_LINK label \"surge-guard-block\"") &&
+              Policy.blocked.contains("block drop in quick on ! lo0 all ! tagged SG_LINK label \"surge-guard-block-in\"") &&
+              !Policy.blocked.contains("port 53"), "Blocked PF rules lost fail-fast outbound return, silent inbound drop, or DHCP bounds")
     _ = try Command.checked("/sbin/pfctl", ["-n", "-f", "-"], input: Policy.blocked)
-    print("PASS: native PF parses root-owned local-source DHCPv4 renewal without opening DNS")
+    print("PASS: native PF parses fail-fast outbound block return, silent inbound drop, and root-owned DHCPv4 renewal without opening DNS")
+
+    var earlyTracker = GateEarlyLaunchTracker(maxNudgeAttempts: 2, settleAfterNetworkSeconds: 2, nudgeCooldownSeconds: 10)
+    let earlySurge = SurgeProcess(pid: 8888, startedSeconds: 1_000, startedMicroseconds: 0)
+    let otherSurge = SurgeProcess(pid: 8889, startedSeconds: 1_001, startedMicroseconds: 0)
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 100, wallNow: 1_020) == .none,
+              "Untracked Surge triggered an unsolicited Enhanced Mode nudge")
+    earlyTracker.trackPreNetworkLaunch(earlySurge)
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: false, guardAllowed: false,
+                                    tunnelConnected: false, now: 100, wallNow: 1_002) == .waitForNetwork,
+              "Pre-network Surge did not keep Gate in waiting_network before primary IPv4 arrived")
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 101, wallNow: 1_003) == .none,
+              "Pre-network Surge nudged immediately on primary network publication without settle window")
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 103.5, wallNow: 1_004) == .none,
+              "Pre-network Surge nudged while Surge was still inside its 5s startup settle window")
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 104, wallNow: 1_006) == .nudgeEnhancedMode(attempt: 1),
+              "Pre-network Surge failed to nudge Enhanced Mode once network and startup settled")
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 103, wallNow: 1_012) == .none,
+              "Backward clock bypassed nudge cooldown")
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 110, wallNow: 1_012) == .none,
+              "Pre-network nudge bypassed cooldown")
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 114, wallNow: 1_016) == .nudgeEnhancedMode(attempt: 2) &&
+              earlyTracker.target == nil,
+              "Second bounded Enhanced Mode nudge did not fire or failed to clear immediately upon exhaustion")
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: false, guardAllowed: false,
+                                    tunnelConnected: false, now: 115, wallNow: 1_017) == .none,
+              "Exhausted pre-network tracker re-entered waiting_network after network drop")
+    earlyTracker.trackPreNetworkLaunch(earlySurge)
+    try check(earlyTracker.evaluate(currentSurge: earlySurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: true, now: 140, wallNow: 1_040) == .none && earlyTracker.target == nil,
+              "Tracker did not clear once Surge connected its tunnel automatically")
+    earlyTracker.trackPreNetworkLaunch(earlySurge)
+    try check(earlyTracker.evaluate(currentSurge: otherSurge, networkReady: true, guardAllowed: false,
+                                    tunnelConnected: false, now: 145, wallNow: 1_045) == .none && earlyTracker.target == nil,
+              "Tracker did not clear after Surge process identity changed")
+    let nudgeLog = LogReader.format("{\"component\":\"SurgeGate\",\"event\":\"surge_enhanced_mode_nudged\",\"message\":\"nudged\"}")
+    let nudgeFailLog = LogReader.format("{\"component\":\"SurgeGate\",\"event\":\"surge_enhanced_mode_nudge_failed\",\"level\":\"warning\",\"message\":\"failed\"}")
+    let runningWaitLog = LogReader.format("{\"component\":\"SurgeGate\",\"event\":\"gate_waiting_network\",\"message\":\"waiting\",\"details\":{\"surge_running\":true}}")
+    try check(nudgeLog.contains("已请求开启 Surge 增强模式") && nudgeFailLog.contains("请求开启 Surge 增强模式失败") &&
+              runningWaitLog.contains("Surge 已在专用组下启动"),
+              "Enhanced mode nudge or pre-network wait events were not formatted accurately in LogReader")
+    print("PASS: pre-network Surge claim waits for primary IPv4, nudges Enhanced Mode within strict bounds, and clears once connected or exhausted")
 
     let maxLAN = (1...64).map { LANTCPBinding(interface: "en0", address: "192.168.1.\($0)") }
     let largeRules = try Policy.blockedRules(lanTCPBindings: maxLAN)
@@ -366,4 +436,158 @@ func protectionTests() throws {
     try EventFile.append(Data("{\"event\":\"recovered\"}".utf8), to: retryLog, owner: getuid(), lockPath: retryLock, lockTimeout: 0.5)
     try check(try String(contentsOfFile: retryLog).contains("\"recovered\""), "EventFile did not recover after brief lock contention")
     print("PASS: EventFile retries bounded lock contention without dropping events and still fails on timeout")
+
+    var sawTypedTimeout = false
+    do {
+        _ = try Command.run("/bin/sleep", ["2"], timeout: 0.05)
+    } catch let timeoutError as CommandTimeoutError {
+        sawTypedTimeout = Command.isTimeout(timeoutError) && timeoutError.description.contains("timed out after")
+    }
+    let syntheticStall = CommandStallError(invocation: "/sbin/pfctl -sr", timeout: 2,
+                                           process: StalledProcess(pid: 99999, executable: "/sbin/pfctl", invocation: "/sbin/pfctl -sr"))
+    let childTimeoutResult = CommandResult(status: Command.timeoutExitStatus, outputData: Data(),
+                                           diagnostics: "warning: transient bootstrap notice\nsurge-guard: /Applications/Surge.app/Contents/Applications/surge-cli --raw status timed out after 2.0s\n")
+    let decodedChildTimeout = Probe.decodeSessionProbeTimeout(childTimeoutResult, invocation: "/bin/launchctl asuser 501 surge-guard session-probe 501")
+    let foreignExit200 = Probe.decodeSessionProbeTimeout(CommandResult(status: Command.timeoutExitStatus, outputData: Data(),
+                                                                       diagnostics: "launchctl: unrelated error\n"),
+                                                         invocation: "/bin/launchctl asuser 501 surge-guard session-probe 501")
+    let outputExit200 = Probe.decodeSessionProbeTimeout(CommandResult(status: Command.timeoutExitStatus, outputData: Data("{}".utf8),
+                                                                      diagnostics: "surge-guard: timed out\n"),
+                                                        invocation: "/bin/launchctl asuser 501 surge-guard session-probe 501")
+    try check(sawTypedTimeout && Command.isTimeout(syntheticStall) && !Command.isTimeout(GuardError("timed out")) &&
+              decodedChildTimeout.map(Command.isTimeout) == true &&
+              decodedChildTimeout?.description.hasPrefix("surge-guard: ") == true &&
+              foreignExit200 == nil && outputExit200 == nil,
+              "Command.isTimeout or cross-process timeout decoding failed to preserve typed timeout semantics")
+    print("PASS: Command.run raises typed CommandTimeoutError, decodes exit 200 across session-probe, and avoids substring matching")
+
+    var statusCache = GuardStatusCache(serviceTTL: 5)
+    let boot = "boot-cache-fixture"
+    let daemonProcess = SurgeProcess(pid: 4321, startedSeconds: 1_000, startedMicroseconds: 10)
+    let recycledProcess = SurgeProcess(pid: 4321, startedSeconds: 2_000, startedMicroseconds: 20)
+    func makeSnapshot(pid: Int32 = 4321, allowed: Bool = true, uptime: Double = 100,
+                      enforcement: String = "persistent_tcp_egress") -> GuardSnapshot {
+        var snap = GuardSnapshot(runId: "cache-run", firewallVerifiedUptime: uptime, allowed: allowed,
+                                 configurationMode: "routes", readiness: nil, session: nil,
+                                 reasons: allowed ? [] : ["blocked_fixture"], enforcement: enforcement)
+        snap.bootId = boot
+        snap.pid = pid
+        snap.checkedUptime = uptime
+        return snap
+    }
+    var clockNow: Double = 100
+    var fullReads = 0
+    var snapshotDecodes = 0
+    var liveProcess: SurgeProcess? = daemonProcess
+    var currentStamp = GuardStatusCache.FileStamp(dev: 1, ino: 10, size: 120, mtimeSec: 100, mtimeNsec: 0)
+    var diskSnapshot = makeSnapshot(allowed: true, uptime: 100)
+    var fullReport = StatusReport(state: "allowed", daemonRunning: true, snapshot: diskSnapshot, reason: "")
+    var maintenanceRecord: SystemUpdate? = nil
+    func readCachedStatus() -> StatusReport {
+        statusCache.read(now: { clockNow },
+                         bootID: { boot },
+                         readFull: { fullReads += 1; return fullReport },
+                         loadSystemUpdate: { maintenanceRecord },
+                         readProcess: { _ in liveProcess },
+                         verifyFiles: {},
+                         statSnapshot: { currentStamp },
+                         decodeSnapshot: { snapshotDecodes += 1; return diskSnapshot })
+    }
+    try check(readCachedStatus().state == "allowed" && fullReads == 1 && snapshotDecodes == 0,
+              "Initial GuardStatusCache read did not populate from readFull")
+    clockNow = 101
+    try check(readCachedStatus().state == "allowed" && fullReads == 1 && snapshotDecodes == 0,
+              "Steady-state GuardStatusCache hit still invoked readFull or re-decoded unchanged snapshot")
+    clockNow = 102
+    currentStamp = GuardStatusCache.FileStamp(dev: 1, ino: 11, size: 128, mtimeSec: 102, mtimeNsec: 0)
+    diskSnapshot = makeSnapshot(allowed: false, uptime: 102)
+    try check(readCachedStatus().state == "blocked" && fullReads == 1 && snapshotDecodes == 1,
+              "GuardStatusCache did not re-decode updated status.json without calling launchctl")
+    clockNow = 103
+    liveProcess = recycledProcess
+    fullReport = StatusReport(state: "allowed", daemonRunning: true, snapshot: makeSnapshot(allowed: true, uptime: 103), reason: "")
+    try check(readCachedStatus().state == "allowed" && fullReads == 2,
+              "GuardStatusCache reused pinned PID after process birth time changed")
+    clockNow = 108.1
+    try check(readCachedStatus().state == "allowed" && fullReads == 3,
+              "GuardStatusCache did not refresh after 5s service TTL expired")
+    clockNow = 107.0
+    try check(readCachedStatus().state == "allowed" && fullReads == 4,
+              "GuardStatusCache ignored backward monotonic clock")
+    clockNow = 108.0
+    diskSnapshot = makeSnapshot(allowed: true, uptime: 108, enforcement: "os_update_maintenance")
+    currentStamp = GuardStatusCache.FileStamp(dev: 1, ino: 12, size: 140, mtimeSec: 108, mtimeNsec: 0)
+    fullReport = StatusReport(state: "unknown", daemonRunning: true, snapshot: diskSnapshot, reason: "system_update_restoration_not_verified")
+    try check(readCachedStatus().state == "unknown" && fullReads == 5,
+              "GuardStatusCache accepted unverified maintenance snapshot on fast path")
+    clockNow = 109.0
+    try check(readCachedStatus().state == "unknown" && fullReads == 6,
+              "GuardStatusCache cached an unverified unknown status")
+    fullReport = StatusReport(state: "allowed", daemonRunning: true, snapshot: makeSnapshot(allowed: true, uptime: 109), reason: "")
+    _ = readCachedStatus()
+    let readsBeforeMaintenance = fullReads
+    maintenanceRecord = SystemUpdate(userID: 501, backupID: UUID().uuidString)
+    clockNow = 110.0
+    _ = readCachedStatus()
+    try check(fullReads == readsBeforeMaintenance + 1,
+              "GuardStatusCache did not fall back immediately when system update maintenance appeared")
+    print("PASS: GuardStatusCache reuses verified (pid, birthTime) in steady state and fails closed on exit, TTL, expiry or maintenance")
+
+    let gateConfigDir = directory.appendingPathComponent("gate-cache")
+    try FileManager.default.createDirectory(at: gateConfigDir, withIntermediateDirectories: true)
+    let gateConfigPath = gateConfigDir.appendingPathComponent("gate.json").path
+    let firstGateConfig = GateConfiguration.standard
+    var secondGateConfig = GateConfiguration.standard
+    secondGateConfig.delayBetweenAppsSeconds = 2
+    try AtomicFile.write(try JSON.encode(firstGateConfig, pretty: true), to: gateConfigPath, mode: 0o600)
+    var gateConfigCache = GateConfigurationCache()
+    var gateConfigReads = 0
+    func loadCachedGateConfig() throws -> GateConfiguration {
+        try gateConfigCache.load(path: gateConfigPath, expectedUID: getuid()) {
+            gateConfigReads += 1
+            guard let data = try UserPaths.readPrivate(gateConfigPath, maximumBytes: 262_144) else {
+                throw GuardError("Missing SurgeGate configuration")
+            }
+            return try GateConfiguration.decode(data)
+        }
+    }
+    try check(try loadCachedGateConfig() == firstGateConfig && gateConfigReads == 1,
+              "GateConfigurationCache did not load initial config")
+    try check(try loadCachedGateConfig() == firstGateConfig && gateConfigReads == 1,
+              "GateConfigurationCache re-decoded unchanged gate.json")
+    try AtomicFile.write(try JSON.encode(secondGateConfig, pretty: true), to: gateConfigPath, mode: 0o600)
+    try check(try loadCachedGateConfig() == secondGateConfig && gateConfigReads == 2,
+              "GateConfigurationCache missed updated gate.json")
+    guard chmod(gateConfigPath, 0o644) == 0 else { throw GuardError("Cannot chmod gate config fixture") }
+    try rejects { _ = try loadCachedGateConfig() }
+    try check(gateConfigReads == 3, "GateConfigurationCache did not invalidate on unsafe file mode")
+    print("PASS: GateConfigurationCache reuses unchanged private gate.json and invalidates on updates or permission drift")
+
+    let advisoryHome = directory.appendingPathComponent("advisory-home")
+    let advisoryPrefs = advisoryHome.appendingPathComponent("Library/Preferences")
+    let advisoryPlugins = advisoryHome.appendingPathComponent("Plugins")
+    try FileManager.default.createDirectory(at: advisoryPrefs, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: advisoryPlugins, withIntermediateDirectories: true)
+    let surgePlist = advisoryPrefs.appendingPathComponent("com.nssurge.surge-mac.plist")
+    let swiftBarPlist = advisoryPrefs.appendingPathComponent("com.ameba.SwiftBar.plist")
+    try PropertyListSerialization.data(fromPropertyList: ["SUAutomaticallyUpdate": true], format: .binary, options: 0).write(to: surgePlist)
+    try PropertyListSerialization.data(fromPropertyList: ["PluginDirectory": advisoryPlugins.path + "/"], format: .binary, options: 0).write(to: swiftBarPlist)
+    let standalonePlugin = advisoryPlugins.appendingPathComponent("surge-guard.5s.sh")
+    let combinedPlugin = advisoryPlugins.appendingPathComponent("combined-menu.30s.sh")
+    try "#!/bin/sh\necho guard\n".write(to: standalonePlugin, atomically: true, encoding: .utf8)
+    try "#!/bin/sh\n\"$HOME/Library/Application Support/SurgeGuard/bin/surge-guard-menu\" --section\n".write(to: combinedPlugin, atomically: true, encoding: .utf8)
+    chmod(standalonePlugin.path, 0o700)
+    chmod(combinedPlugin.path, 0o700)
+    let detectedAdvisories = DoctorAdvisories.inspect(homeDirectory: advisoryHome.path, expectedUID: getuid())
+    try check(Set(detectedAdvisories.map(\.code)) == ["surge_auto_update_enabled", "duplicate_swiftbar_plugin"] &&
+              !detectedAdvisories.contains(where: { $0.message.contains("//surge-guard.5s.sh") }),
+              "DoctorAdvisories failed to detect Surge auto-update and normalized duplicate SwiftBar plugin")
+    chmod(standalonePlugin.path, 0o600)
+    try check(Set(DoctorAdvisories.inspect(homeDirectory: advisoryHome.path, expectedUID: getuid()).map(\.code)) == ["surge_auto_update_enabled"],
+              "DoctorAdvisories flagged a non-executable disabled surge-guard.5s.sh")
+    try PropertyListSerialization.data(fromPropertyList: ["SUAutomaticallyUpdate": false], format: .binary, options: 0).write(to: surgePlist)
+    try FileManager.default.removeItem(at: standalonePlugin)
+    try check(DoctorAdvisories.inspect(homeDirectory: advisoryHome.path, expectedUID: getuid()).isEmpty,
+              "DoctorAdvisories reported false positives on clean local preferences")
+    print("PASS: DoctorAdvisories flags Surge SUAutomaticallyUpdate and active duplicate SwiftBar plugins without false positives")
 }

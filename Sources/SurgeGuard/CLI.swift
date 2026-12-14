@@ -132,8 +132,13 @@ enum CLI {
         if action == "session-probe" {
             guard args.count == 2, let uid = UInt32(args[1]) else { throw GuardError("Invalid internal session probe") }
             try Probe.dropPrivileges(to: uid)
-            let observation = try Probe.session(configuration: Configuration.load())
-            print(try JSON.encode(observation))
+            do {
+                let observation = try Probe.session(configuration: Configuration.load())
+                print(try JSON.encode(observation))
+            } catch where Command.isTimeout(error) {
+                fputs("surge-guard: \(error)\n", stderr)
+                exit(Command.timeoutExitStatus)
+            }
             return
         }
         if action == "os-update-gate-probe" {
@@ -224,6 +229,26 @@ enum CLI {
                 print("State: \(lockdown.state.rawValue) (\(lockdown.diagnosticSummary))")
             } catch {
                 print("Unavailable: \(error)")
+            }
+            print("=== Local environment advisories (read-only) ===")
+            let advisoryTarget: (home: String, uid: uid_t)? = {
+                if geteuid() == 0 {
+                    guard let uid = try? Probe.consoleUID(), let account = getpwuid(uid) else { return nil }
+                    return (String(cString: account.pointee.pw_dir), uid)
+                }
+                return (FileManager.default.homeDirectoryForCurrentUser.path, getuid())
+            }()
+            if let advisoryTarget {
+                let advisories = DoctorAdvisories.inspect(homeDirectory: advisoryTarget.home, expectedUID: advisoryTarget.uid)
+                if advisories.isEmpty {
+                    print("None")
+                } else {
+                    for advisory in advisories {
+                        print("[\(advisory.code)] \(advisory.message)")
+                    }
+                }
+            } else {
+                print("Skipped (no interactive console user session)")
             }
             print("=== Paths ===\nPolicy: \(Paths.configuration)\nPrivate events: \(Paths.eventsLog)")
             if geteuid() == 0 {

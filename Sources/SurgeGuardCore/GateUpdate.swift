@@ -61,6 +61,79 @@ public enum GateSurgeStartupCollision {
     }
 }
 
+public struct GateEarlyLaunchTracker: Equatable {
+    public enum Action: Equatable {
+        case none
+        case waitForNetwork
+        case nudgeEnhancedMode(attempt: Int)
+    }
+
+    public private(set) var target: SurgeProcess?
+    private var networkReadySince: Double?
+    private var nudgeAttempts = 0
+    private var lastNudgeAt: Double?
+    public let maxNudgeAttempts: Int
+    public let settleAfterNetworkSeconds: Double
+    public let nudgeCooldownSeconds: Double
+
+    public init(maxNudgeAttempts: Int = 2,
+                settleAfterNetworkSeconds: Double = 2,
+                nudgeCooldownSeconds: Double = 10) {
+        self.maxNudgeAttempts = maxNudgeAttempts
+        self.settleAfterNetworkSeconds = settleAfterNetworkSeconds
+        self.nudgeCooldownSeconds = nudgeCooldownSeconds
+    }
+
+    public mutating func clear() {
+        target = nil
+        networkReadySince = nil
+        nudgeAttempts = 0
+        lastNudgeAt = nil
+    }
+
+    public mutating func trackPreNetworkLaunch(_ process: SurgeProcess) {
+        target = process
+        networkReadySince = nil
+        nudgeAttempts = 0
+        lastNudgeAt = nil
+    }
+
+    public mutating func evaluate(currentSurge: SurgeProcess?,
+                                  networkReady: Bool,
+                                  guardAllowed: Bool,
+                                  tunnelConnected: Bool,
+                                  now: Double,
+                                  wallNow: Double) -> Action {
+        guard let target else { return .none }
+        guard currentSurge == target else {
+            clear()
+            return .none
+        }
+        if guardAllowed || tunnelConnected {
+            clear()
+            return .none
+        }
+        guard networkReady else {
+            networkReadySince = nil
+            return .waitForNetwork
+        }
+        if networkReadySince == nil {
+            networkReadySince = now
+            return .none
+        }
+        if target.needsStartupSettle(now: wallNow) { return .none }
+        guard now >= networkReadySince!, now - networkReadySince! >= settleAfterNetworkSeconds else { return .none }
+        if let lastNudgeAt {
+            guard now >= lastNudgeAt, now - lastNudgeAt >= nudgeCooldownSeconds else { return .none }
+        }
+        nudgeAttempts += 1
+        let attempt = nudgeAttempts
+        lastNudgeAt = now
+        if nudgeAttempts >= maxNudgeAttempts { clear() }
+        return .nudgeEnhancedMode(attempt: attempt)
+    }
+}
+
 public struct GateRetry {
     public private(set) var nextAttempt: Double = 0
     public private(set) var failure: String?

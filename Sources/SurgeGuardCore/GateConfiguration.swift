@@ -121,6 +121,63 @@ public struct GateConfiguration: Codable, Equatable {
     }
 }
 
+public struct GateConfigurationCache {
+    private struct FileStamp: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let uid: uid_t
+        let mode: mode_t
+    }
+
+    private var stamp: FileStamp?
+    private var cached: GateConfiguration?
+
+    public init() {}
+
+    public mutating func load(path: String = UserPaths.config,
+                              expectedUID: uid_t = getuid(),
+                              loadFull: () throws -> GateConfiguration = { try GateConfiguration.load() }) throws -> GateConfiguration {
+        do {
+            let before = Self.readValidatedStamp(at: path, expectedUID: expectedUID)
+            if let before, before == stamp, let cached {
+                return cached
+            }
+            let loaded = try loadFull()
+            let after = Self.readValidatedStamp(at: path, expectedUID: expectedUID)
+            if let before, before == after {
+                stamp = before
+                cached = loaded
+            } else {
+                stamp = nil
+                cached = nil
+            }
+            return loaded
+        } catch {
+            stamp = nil
+            cached = nil
+            throw error
+        }
+    }
+
+    private static func readValidatedStamp(at path: String, expectedUID: uid_t) -> FileStamp? {
+        var info = stat()
+        guard lstat(path, &info) == 0,
+              info.st_uid == expectedUID,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o077 == 0,
+              info.st_size >= 0,
+              info.st_size <= 262_144 else {
+            return nil
+        }
+        return FileStamp(dev: info.st_dev, ino: info.st_ino, size: info.st_size,
+                         mtimeSec: info.st_mtimespec.tv_sec, mtimeNsec: info.st_mtimespec.tv_nsec,
+                         uid: info.st_uid, mode: info.st_mode)
+    }
+}
+
 public struct GateSession: Codable {
     public static let maximumBytes: Int64 = 1_048_576
     public var apps: [String]
@@ -174,7 +231,7 @@ public struct GateStatusReport: Decodable {
         case "restoring": return "🟠 恢复应用中（\(status.pending.count) 个待恢复）"
         case "waiting": return "🟠 等待网络门禁"
         case "waiting_network": return "🟠 等待 macOS 主网络就绪"
-        case "waiting_identity": return "🟠 等待阻断以修复身份"
+        case "waiting_identity": return "🟠 等待修复 Surge 身份"
         case "waiting_vif_lockdown_quit": return "🟠 等待确认 Surge 退出（VIF 锁定）"
         case "update_pausing": return "🟠 暂停确认中 · 等待启动请求结束"
         case "launch_pending": return "🟠 启动请求尚未结束"
