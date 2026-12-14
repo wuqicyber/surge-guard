@@ -195,6 +195,36 @@ func protectionTests() throws {
     try rejects { _ = try SessionObservation.collect(configuration: configuration) { _ in "{}" } }
     print("PASS: bounded concurrent rule queries preserve URL order, configuration binding and fail-closed errors")
 
+    let unavailable = try Command.run("/bin/sh", ["-c", "printf '%s\\n' \"$1\" >&2; exit 1", "fixture",
+                                                     "Surge isn't running on the local machine. Use --remote to specify a remote target."])
+    let otherFailure = try Command.run("/bin/sh", ["-c", "printf '%s\\n' 'Invalid controller response' >&2; exit 1"])
+    let freshResponse = try Command.run("/usr/bin/printf", ["%s", status])
+    let statusArguments = ["--raw", "status"]
+    var clock = 100.0
+    var budgets: [Double] = []
+    let recoveredStatus = try Probe.routeQuery(statusArguments, now: { clock }) { arguments, timeout in
+        try check(arguments == statusArguments, "A retry changed the route probe command")
+        budgets.append(timeout)
+        clock += 0.25
+        return budgets.count == 1 ? unavailable : freshResponse
+    }
+    try check(recoveredStatus == status && budgets == [2, 1.75],
+              "Transient local controller failure did not recover within the original command budget")
+
+    for (response, elapsed, expectedCalls) in [(unavailable, 0.25, 2), (unavailable, 2, 1), (otherFailure, 0.25, 1)] {
+        clock = 100
+        var attempts = 0
+        try rejects {
+            _ = try Probe.routeQuery(statusArguments, now: { clock }) { _, _ in
+                attempts += 1
+                clock += elapsed
+                return response
+            }
+        }
+        try check(attempts == expectedCalls, "A persistent, expired or unrelated CLI failure was retried outside its bounds")
+    }
+    print("PASS: local Surge controller retry uses only the original query budget and returns fresh CLI output or fails closed")
+
     var snapshot = GuardSnapshot(runId: "fixture", firewallVerifiedUptime: SystemClock.seconds, allowed: false,
                                  configurationMode: "routes", readiness: nil, session: observation, reasons: [],
                                  sessionCheckedUptime: 100)

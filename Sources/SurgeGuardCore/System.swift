@@ -9,6 +9,11 @@ public struct CommandResult {
     public var output: String { String(decoding: outputData, as: UTF8.self) }
     public let diagnostics: String
     public var combined: String { output + diagnostics }
+
+    fileprivate func checkedOutput(_ invocation: String) throws -> String {
+        guard status == 0 else { throw GuardError("\(invocation) failed: \(combined.trimmingCharacters(in: .whitespacesAndNewlines))") }
+        return output
+    }
 }
 
 public enum Command {
@@ -148,8 +153,7 @@ public enum Command {
                                input: String? = nil, timeout: TimeInterval = 2) throws -> String {
         let result = try run(executable, arguments, input: input, timeout: timeout)
         let invocation = ([executable] + arguments).joined(separator: " ")
-        guard result.status == 0 else { throw GuardError("\(invocation) failed: \(result.combined.trimmingCharacters(in: .whitespacesAndNewlines))") }
-        return result.output
+        return try result.checkedOutput(invocation)
     }
 }
 
@@ -196,8 +200,28 @@ public enum Probe {
             throw GuardError("Surge CLI queries must run as the console user")
         }
         return try SessionObservation.collect(configuration: configuration) { arguments in
-            try Command.checked(surgeCLI, arguments)
+            try routeQuery(arguments)
         }
+    }
+
+    package static func routeQuery(_ arguments: [String],
+                                   now: () -> Double = { SystemClock.seconds },
+                                   run: ([String], TimeInterval) throws -> CommandResult = {
+                                       try Command.run(surgeCLI, $0, timeout: $1)
+                                   }) throws -> String {
+        let timeout: TimeInterval = 2
+        let deadline = now() + timeout
+        let invocation = ([surgeCLI] + arguments).joined(separator: " ")
+        let first = try run(arguments, timeout)
+        let remaining = deadline - now()
+        let unavailable = "Surge isn't running on the local machine."
+        let diagnostic = first.combined.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The CLI also emits this message when it cannot connect to a running Surge.
+        if first.status != 0, remaining > 0,
+           diagnostic == unavailable || diagnostic == unavailable + " Use --remote to specify a remote target." {
+            return try run(arguments, remaining).checkedOutput(invocation)
+        }
+        return try first.checkedOutput(invocation)
     }
 
     public static func privilegedSession(configuration: Configuration, helperPath: String = Paths.binary) throws -> SessionObservation {

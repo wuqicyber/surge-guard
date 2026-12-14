@@ -2941,3 +2941,34 @@ Mirroring end-to-end reconnection acceptance after system Guard deployment.
   processes, and the independent recovery preflight passed.
 
 A new login cycle and visual menu inspection were not performed.
+
+## 2026-12-13 — Intermittent local Surge CLI probe failures
+
+The installed Guard logged 129 local-controller failures between 17:11:48
+and 17:21:53 HST while the same Surge process remained running. The median
+duration of those failed Guard queries was about 297 ms. Both status and
+rule-explanation reads were affected. The logs identify the failed local
+control query, with insufficient detail to identify which part of the local
+handshake failed. Guard's first failed read invalidated the route result and
+caused repeated block/allow transitions.
+
+The route probe now retries the CLI's specific local-controller error once
+within the original per-command timeout. A successful retry still goes through
+normal response and policy validation. The daemon's three-second expiry from
+dispatch, generation checks, and fail-closed handling still apply.
+
+Performed:
+
+- With Guard manually unlocked, 168 individual CLI reads succeeded at
+  concurrency levels of one, two, and four. The installed console-user helper
+  returned matching routes in 24 read-only calls. Another 24 direct console-user
+  checks through the patched probe returned ready results. These checks did not
+  reproduce the original local-controller error.
+- The regression fixture recovered from an injected first failure, verified
+  the remaining time passed to the retry, and rejected persistent, expired and
+  unrelated failures.
+- `scripts/check.sh` passed, including the warnings-as-errors release build,
+  command timeout and pipe regressions, and CLI validation.
+
+Not performed: deployment, re-enabling Guard, reproducing the live failure
+with protection enabled, or live PF enforcement acceptance.
